@@ -2,12 +2,15 @@
 
 Phase 0 spike 结论：开放式整词辨认不稳定；给定候选后仲裁很稳。
 因此本模块只做「从候选中选，或标〔待辨〕」，绝不开放编造。
+
+说明：RapidOCR / Paddle 的 recognize 返回块级 bbox（整行/整词），无真正单字检测框。
+单字级仲裁对块内文字按宽度（横排）或高度（竖排）近似均分切分，并标注
+``bbox_source=approximate``；有引擎提供 char boxes 时可直接复用。
 """
 
 from __future__ import annotations
 
 import json
-import re
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Sequence
@@ -19,6 +22,23 @@ from ai_service import AIService, UNCERTAIN_MARK
 
 # 低于此置信度的仲裁结果降为〔待辨〕，避免虚假确定性。
 DEFAULT_MIN_CONFIDENCE = 0.75
+# 块级置信度低于此阈值时，对形近字做单字仲裁。
+DEFAULT_BLOCK_SCORE_THRESHOLD = 0.72
+
+# 繁体形近 / 客户案例常见误识（原字 → 候选）。只列可互换形近字，不开放编造。
+CONFUSABLE_GLYPHS: Dict[str, List[str]] = {
+    "本": ["天", "木"],
+    "天": ["本"],
+    "開": ["放", "閑"],
+    "放": ["開"],
+    "幾": ["十"],
+    "十": ["幾"],
+    "組": ["租", "粗"],
+    "織": ["酸"],
+    "員": ["目"],
+    "報": ["服"],
+    "刊": ["利"],
+}
 
 
 class GlyphArbiter:
@@ -28,9 +48,11 @@ class GlyphArbiter:
         self,
         ai: AIService,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        block_score_threshold: float = DEFAULT_BLOCK_SCORE_THRESHOLD,
     ):
         self.ai = ai
         self.min_confidence = min_confidence
+        self.block_score_threshold = block_score_threshold
 
     @property
     def available(self) -> bool:
@@ -139,6 +161,101 @@ class GlyphArbiter:
             resolved.append({**conflict, "arbitration": decision})
         return resolved
 
+    def arbitrate_low_confidence_chars(
+        self,
+        image: np.ndarray | str | Path,
+        block: Dict,
+        *,
+        direction: str = "horizontal-ltr",
+        score_threshold: float | None = None,
+        confusable: Dict[str, List[str]] | None = None,
+    ) -> Dict:
+        """对低置信块做单字级候选仲裁（无真单字框时按宽度/高度近似切分）。
+
+        ``block`` 需含 ``text``、``bbox``（四点或 xywh）、可选 ``confidence`` /
+        ``chars``（若引擎已给单字框则优先使用）。
+
+        Returns:
+            text（仲裁后）、decisions（每字仲裁记录）、bbox_source
+        """
+        text = str(block.get("text") or "")
+        compact = "".join(ch for ch in text if not ch.isspace())
+        threshold = (
+            self.block_score_threshold
+            if score_threshold is None
+            else float(score_threshold)
+        )
+        table = confusable if confusable is not None else CONFUSABLE_GLYPHS
+        block_score = float(block.get("confidence") or block.get("score") or 1.0)
+
+        char_entries = list(block.get("chars") or [])
+        bbox_source = "engine-chars"
+        if not char_entries:
+            char_entries = approximate_char_boxes(
+                block.get("bbox"),
+                compact,
+                direction=direction,
+            )
+            bbox_source = "approximate"
+
+        # 放大读入整图，便于按 bbox crop
+        full = self._load_image_array(image)
+        decisions: List[Dict] = []
+        chars = list(compact)
+
+        for entry in char_entries:
+            idx = int(entry.get("index", len(decisions)))
+            ch = str(entry.get("char") or (chars[idx] if 0 <= idx < len(chars) else ""))
+            if not ch:
+                continue
+            char_score = entry.get("confidence", entry.get("score", block_score))
+            try:
+                char_score = float(char_score)
+            except (TypeError, ValueError):
+                char_score = block_score
+            # 仅处理：块/字低置信 且 该字在形近表中
+            alts = list(table.get(ch) or [])
+            if not alts:
+                continue
+            if char_score >= threshold and block_score >= threshold:
+                continue
+            candidates = [ch, *alts]
+            crop = crop_by_bbox(full, entry.get("bbox")) if full is not None else None
+            if crop is None or crop.size == 0:
+                decision = {
+                    "glyph": UNCERTAIN_MARK,
+                    "confidence": 0.0,
+                    "source": "char-crop-unavailable",
+                    "candidates": candidates,
+                    "reason": "单字裁切失败",
+                }
+            else:
+                # 单字图过小则放大，便于 VLM 看清笔画
+                crop = _upscale_min_side(crop, min_side=64)
+                decision = self.arbitrate(crop, candidates)
+            decisions.append(
+                {
+                    "index": idx,
+                    "original": ch,
+                    "conflict": True,
+                    "candidates": candidates,
+                    "bbox": entry.get("bbox"),
+                    "bbox_source": entry.get("bbox_source") or bbox_source,
+                    "score": char_score,
+                    "arbitration": decision,
+                }
+            )
+            glyph = str(decision.get("glyph") or UNCERTAIN_MARK)
+            if glyph != UNCERTAIN_MARK and 0 <= idx < len(chars):
+                chars[idx] = glyph
+
+        return {
+            "text": "".join(chars),
+            "decisions": decisions,
+            "bbox_source": bbox_source,
+            "original_text": compact,
+        }
+
     @staticmethod
     def _prompt(candidates: Sequence[str]) -> str:
         return f"""你是字形辨认专家。只看这张裁切小图里的汉字字形。
@@ -166,6 +283,119 @@ class GlyphArbiter:
         bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         cv2.imwrite(str(path), bgr)
         return path
+
+    @staticmethod
+    def _load_image_array(image: np.ndarray | str | Path) -> np.ndarray | None:
+        if isinstance(image, np.ndarray):
+            return image
+        path = Path(image)
+        loaded = cv2.imread(str(path))
+        return loaded
+
+
+def approximate_char_boxes(
+    bbox,
+    text: str,
+    *,
+    direction: str = "horizontal-ltr",
+) -> List[Dict]:
+    """按块级 bbox 均分近似单字框。竖排按高度切，横排按宽度切。"""
+    compact = "".join(ch for ch in str(text or "") if not ch.isspace())
+    if not compact:
+        return []
+    box = _normalize_bbox(bbox)
+    if box is None:
+        return []
+    x0, y0, x1, y1 = box
+    n = len(compact)
+    vertical = direction.startswith("vertical")
+    entries: List[Dict] = []
+    for i, ch in enumerate(compact):
+        if vertical:
+            span = (y1 - y0) / n
+            cy0 = y0 + i * span
+            cy1 = y0 + (i + 1) * span
+            char_bbox = [[x0, cy0], [x1, cy0], [x1, cy1], [x0, cy1]]
+        else:
+            span = (x1 - x0) / n
+            cx0 = x0 + i * span
+            cx1 = x0 + (i + 1) * span
+            char_bbox = [[cx0, y0], [cx1, y0], [cx1, y1], [cx0, y1]]
+        entries.append(
+            {
+                "index": i,
+                "char": ch,
+                "bbox": char_bbox,
+                "bbox_source": "approximate",
+            }
+        )
+    return entries
+
+
+def crop_by_bbox(image: np.ndarray, bbox) -> np.ndarray | None:
+    """从整图按四点/xywh bbox 裁切，带少量 padding。"""
+    if image is None or image.size == 0:
+        return None
+    box = _normalize_bbox(bbox)
+    if box is None:
+        return None
+    x0, y0, x1, y1 = box
+    h, w = image.shape[:2]
+    pad_x = max(1, int((x1 - x0) * 0.08))
+    pad_y = max(1, int((y1 - y0) * 0.08))
+    left = max(0, int(np.floor(x0)) - pad_x)
+    top = max(0, int(np.floor(y0)) - pad_y)
+    right = min(w, int(np.ceil(x1)) + pad_x)
+    bottom = min(h, int(np.ceil(y1)) + pad_y)
+    if right <= left or bottom <= top:
+        return None
+    return image[top:bottom, left:right].copy()
+
+
+def _normalize_bbox(bbox) -> tuple[float, float, float, float] | None:
+    """统一为 (x0, y0, x1, y1)。支持四点多边形或 {x,y,width,height}。"""
+    if bbox is None:
+        return None
+    if isinstance(bbox, dict):
+        try:
+            x = float(bbox["x"])
+            y = float(bbox["y"])
+            w = float(bbox["width"])
+            h = float(bbox["height"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (x, y, x + w, y + h)
+    if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+        # xyxy flat
+        if all(isinstance(v, (int, float)) for v in bbox[:4]) and not isinstance(
+            bbox[0], (list, tuple)
+        ):
+            x0, y0, x1, y1 = map(float, bbox[:4])
+            if x1 < x0:
+                x0, x1 = x1, x0
+            if y1 < y0:
+                y0, y1 = y1, y0
+            return (x0, y0, x1, y1)
+        try:
+            xs = [float(p[0]) for p in bbox]
+            ys = [float(p[1]) for p in bbox]
+        except (TypeError, ValueError, IndexError):
+            return None
+        return (min(xs), min(ys), max(xs), max(ys))
+    return None
+
+
+def _upscale_min_side(image: np.ndarray, min_side: int = 64) -> np.ndarray:
+    h, w = image.shape[:2]
+    side = min(h, w)
+    if side >= min_side or side <= 0:
+        return image
+    scale = min_side / side
+    return cv2.resize(
+        image,
+        (max(1, int(w * scale)), max(1, int(h * scale))),
+        interpolation=cv2.INTER_CUBIC,
+    )
 
 
 def majority_vote(candidates: Sequence[str]) -> Dict:

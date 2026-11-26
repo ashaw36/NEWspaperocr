@@ -34,6 +34,25 @@ AGGREGATE_RETRY_HINT = (
 )
 
 
+def _rebuild_with_spaces(original: str, compact_new: str) -> str:
+    """把紧凑仲裁结果写回原串，尽量保留空白位置。"""
+    chars = list(compact_new or "")
+    out: List[str] = []
+    i = 0
+    for ch in original or "":
+        if ch.isspace():
+            out.append(ch)
+            continue
+        if i < len(chars):
+            out.append(chars[i])
+            i += 1
+        else:
+            break
+    if i < len(chars):
+        out.extend(chars[i:])
+    return "".join(out)
+
+
 class WorkflowStateError(RuntimeError):
     pass
 
@@ -972,6 +991,31 @@ class DocumentWorkflow:
                 text, arbitrations = self._apply_glyph_arbitration(
                     prepared, text, conflicts, arbiter
                 )
+            # 单引擎形近误识：对低置信块做近似单字仲裁（无真单字框）
+            if arbiter is not None and arbiter.available:
+                text, char_arbs = self._apply_char_glyph_arbitration(
+                    prepared,
+                    text,
+                    recognition.get("text_blocks") or [],
+                    arbiter,
+                    direction=direction,
+                )
+                if char_arbs:
+                    arbitrations = list(arbitrations) + char_arbs
+            ink_ratio = self._ink_ratio(crop)
+            has_ink = ink_ratio >= 0.004
+            empty_reason = None
+            if not str(text or "").strip():
+                label = region.get("label") or "body"
+                if has_ink:
+                    empty_reason = (
+                        f"区域 {region_id}(label={label}) 裁切有墨迹"
+                        f"（ink_ratio={ink_ratio:.4f}）但 OCR 无字"
+                    )
+                else:
+                    empty_reason = (
+                        f"区域 {region_id}(label={label}) 裁切无墨迹，确认为空区"
+                    )
             mapped.append(
                 {
                     "region_id": region_id,
@@ -992,9 +1036,35 @@ class DocumentWorkflow:
                     "ocr_conflicts": conflicts,
                     "glyph_arbitrations": arbitrations,
                     "secondary_text": recognition.get("secondary_text") or "",
+                    "has_ink": has_ink,
+                    "ink_ratio": round(ink_ratio, 5),
+                    "empty_reason": empty_reason,
                 }
             )
         return mapped
+
+    @staticmethod
+    def _ink_ratio(image) -> float:
+        """裁切图墨迹占比，用于区分「真空白」与「有字 OCR 失败」。"""
+        if image is None:
+            return 0.0
+        try:
+            import numpy as np
+
+            gray = (
+                cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                if getattr(image, "ndim", 0) == 3
+                else image
+            )
+            if gray is None or gray.size == 0:
+                return 0.0
+            blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+            _, ink = cv2.threshold(
+                blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+            )
+            return float(np.count_nonzero(ink)) / float(ink.size)
+        except Exception:
+            return 0.0
 
     def _apply_glyph_arbitration(
         self,
@@ -1033,6 +1103,57 @@ class DocumentWorkflow:
                 chars.append(glyph)
         # 冲突后以紧凑串为 raw_text（原空白已在 OCR 拼接中不稳定）
         return "".join(chars), decisions
+
+    def _apply_char_glyph_arbitration(
+        self,
+        crop_image,
+        text: str,
+        text_blocks: List[Dict],
+        arbiter: GlyphArbiter,
+        *,
+        direction: str = "horizontal-ltr",
+    ) -> tuple[str, List[Dict]]:
+        """对低置信 OCR 块做近似单字形近仲裁（今本/今天 等单引擎误识）。"""
+        if not text_blocks:
+            # 无块信息时把整段当一块
+            text_blocks = [
+                {
+                    "text": text,
+                    "confidence": 0.5,
+                    "bbox": [
+                        [0, 0],
+                        [max(1, crop_image.shape[1] - 1), 0],
+                        [
+                            max(1, crop_image.shape[1] - 1),
+                            max(1, crop_image.shape[0] - 1),
+                        ],
+                        [0, max(1, crop_image.shape[0] - 1)],
+                    ],
+                }
+            ]
+        all_decisions: List[Dict] = []
+        # 按块依次仲裁；块文本拼接后若与 region text 不一致，以仲裁后块文本重建
+        rebuilt_parts: List[str] = []
+        for block in text_blocks:
+            block_text = str(block.get("text") or "")
+            if not block_text.strip():
+                rebuilt_parts.append(block_text)
+                continue
+            result = arbiter.arbitrate_low_confidence_chars(
+                crop_image, block, direction=direction
+            )
+            decisions = result.get("decisions") or []
+            if decisions:
+                all_decisions.extend(decisions)
+                # 尽量保留原空白：仅替换非空白字符序列
+                compact_new = result.get("text") or ""
+                rebuilt_parts.append(_rebuild_with_spaces(block_text, compact_new))
+            else:
+                rebuilt_parts.append(block_text)
+        if not all_decisions:
+            return text, []
+        new_text = "\n".join(p for p in rebuilt_parts if p is not None)
+        return new_text or text, all_decisions
 
     def _attach_coverage_index(
         self, page_number: int, mapped_regions: List[Dict]
