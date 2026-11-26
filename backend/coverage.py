@@ -8,6 +8,19 @@ from __future__ import annotations
 import re
 from typing import Dict, Iterable, List, Sequence
 
+# 通常应有文字的标签；空结果需要解释，不能静默 empty。
+CONTENT_LABELS = {
+    "masthead",
+    "title",
+    "subtitle",
+    "body",
+    "caption",
+    "metadata",
+    "advertisement",
+    "报头",
+    "刊头",
+}
+
 
 def page_code(page_number: int) -> str:
     return f"P{int(page_number):02d}"
@@ -65,6 +78,9 @@ def build_region_index(
             "char_count": len(re.sub(r"\s+", "", text)),
             "line_count": len(lines),
             "lines": [],
+            "has_ink": region.get("has_ink"),
+            "ink_ratio": region.get("ink_ratio"),
+            "empty_reason": region.get("empty_reason"),
         }
         for line_i, line in enumerate(lines, 1):
             line_id = f"{column_id}-L{line_i:02d}"
@@ -86,31 +102,65 @@ def mark_transcribed(
     *,
     require_nonempty: bool = True,
 ) -> List[Dict]:
-    """根据已誊录 region_id 更新状态：completed / empty / missing。"""
+    """根据已誊录 region_id 更新状态：completed / empty / ocr_failed / missing。"""
     done = {str(rid) for rid in (transcribed_region_ids or [])}
     # 若未显式传入，则按 index 内 char_count 推断
     for entry in index:
         rid = entry["region_id"]
         has_text = int(entry.get("char_count") or 0) > 0
+        label = str(entry.get("label") or "body")
         if require_nonempty and not has_text:
-            entry["status"] = "empty"
-            for line in entry.get("lines") or []:
-                line["status"] = "empty"
+            _mark_empty_or_failed(entry)
             continue
         if done and rid in done:
             entry["status"] = "completed"
+            entry.pop("empty_reason", None)
         elif has_text:
             entry["status"] = "completed" if not done else "missing"
         else:
-            entry["status"] = "empty"
+            _mark_empty_or_failed(entry)
         for line in entry.get("lines") or []:
             if entry["status"] == "completed" and int(line.get("char_count") or 0) > 0:
                 line["status"] = "completed"
-            elif entry["status"] == "empty":
-                line["status"] = "empty"
+            elif entry["status"] in {"empty", "ocr_failed"}:
+                line["status"] = entry["status"]
             else:
                 line["status"] = entry["status"]
+        # 内容标签空结果必须带解释
+        if entry["status"] in {"empty", "ocr_failed"} and not entry.get("empty_reason"):
+            entry["empty_reason"] = _default_empty_reason(entry, label)
     return index
+
+
+def _mark_empty_or_failed(entry: Dict) -> None:
+    """无字时：有墨迹 → ocr_failed；无墨迹 → empty（带原因）。"""
+    label = str(entry.get("label") or "body")
+    has_ink = entry.get("has_ink")
+    if has_ink is True:
+        entry["status"] = "ocr_failed"
+        entry["empty_reason"] = (
+            entry.get("empty_reason")
+            or f"区域 {entry.get('region_id')}(label={label}) 检测到墨迹但 OCR 无字"
+        )
+    else:
+        entry["status"] = "empty"
+        entry["empty_reason"] = entry.get("empty_reason") or _default_empty_reason(
+            entry, label
+        )
+    for line in entry.get("lines") or []:
+        line["status"] = entry["status"]
+
+
+def _default_empty_reason(entry: Dict, label: str) -> str:
+    rid = entry.get("region_id")
+    if entry.get("has_ink") is False:
+        return f"区域 {rid}(label={label}) 裁切无墨迹，确认为空区"
+    if label in CONTENT_LABELS:
+        return (
+            f"区域 {rid}(label={label}) OCR 未识别到文字；"
+            f"请核对原图是否确无文字或裁切/方向有误"
+        )
+    return f"区域 {rid}(label={label}) 无文字"
 
 
 def check_coverage(index: Sequence[Dict]) -> Dict:
@@ -118,6 +168,7 @@ def check_coverage(index: Sequence[Dict]) -> Dict:
     total = len(index)
     completed = sum(1 for e in index if e.get("status") == "completed")
     empty = sum(1 for e in index if e.get("status") == "empty")
+    ocr_failed = [e for e in index if e.get("status") == "ocr_failed"]
     missing = [e for e in index if e.get("status") == "missing"]
     pending = [e for e in index if e.get("status") == "pending"]
 
@@ -132,6 +183,21 @@ def check_coverage(index: Sequence[Dict]) -> Dict:
             f"覆盖未核：区域 {entry.get('index_id')} (region_id={entry.get('region_id')}) "
             f"仍为 pending，不得视为已完成"
         )
+    for entry in ocr_failed:
+        reason = entry.get("empty_reason") or (
+            f"区域 {entry.get('index_id')} (region_id={entry.get('region_id')}) "
+            f"label={entry.get('label')} 有墨迹但 OCR 为空"
+        )
+        warnings.append(f"覆盖可疑：{reason}")
+    # 内容标签的 empty 也要有解释性 warning（不再无声 empty）
+    for entry in index:
+        if entry.get("status") != "empty":
+            continue
+        label = str(entry.get("label") or "")
+        if label not in CONTENT_LABELS:
+            continue
+        reason = entry.get("empty_reason") or _default_empty_reason(entry, label)
+        warnings.append(f"覆盖标注 empty：{reason}")
 
     missing_lines = []
     for entry in index:
@@ -146,16 +212,18 @@ def check_coverage(index: Sequence[Dict]) -> Dict:
                 missing_lines.append(line.get("index_id"))
                 warnings.append(f"覆盖缺失：行 {line.get('index_id')}")
 
+    # ocr_failed 视同未完成（有墨无字），破坏 ok
     return {
         "total_regions": total,
         "completed_regions": completed,
         "empty_regions": empty,
+        "ocr_failed_regions": len(ocr_failed),
         "missing_regions": len(missing),
         "pending_regions": len(pending),
         "missing_lines": missing_lines,
         "coverage_ratio": (completed / total) if total else 1.0,
         "warnings": warnings,
-        "ok": not missing and not pending,
+        "ok": not missing and not pending and not ocr_failed,
     }
 
 

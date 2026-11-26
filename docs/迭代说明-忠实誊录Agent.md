@@ -38,9 +38,30 @@
 
 ## 遗留问题
 
+### 2026-11-26 已修复
+
+1. **P0 虚增字符比误报（已修）**  
+   根因：整页「誊录稿/OCR 字符比 > 1.35」在 raw 覆盖不全时会把 LLM 忠实补全误判为虚增，导致 3 轮空转。  
+   修复：`self_check` 仅在 coverage **无 empty/missing/pending/ocr_failed** 时才启用整页字符比；否则依赖语义替换探针、未仲裁冲突、覆盖缺失。单测：`test_self_check_skips_inflation_when_raw_coverage_incomplete`。
+
+2. **P1 单字级 crop 字形仲裁（已落地近似方案）**  
+   确认：RapidOCR/Paddle `recognize` 块仅有**块级** bbox + 整块 score，无真单字检测框。  
+   修复：`GlyphArbiter.arbitrate_low_confidence_chars` 按宽度/高度均分近似切字（`bbox_source=approximate`），对低置信且落在形近表的字做候选约束 VLM 仲裁；候选外一律〔待辨〕。`workflow._ocr_regions_columnwise` 已接入。  
+   **未修干净**：近似切分在密字/竖排歪斜时可能裁偏；无引擎真单字框前精度有限。目录人名等仍需人工核。
+
+3. **P2 校勘报告原件基本信息（已修）**  
+   `extract_document_meta` 识别 masthead/报头（否则 order 最前有字区），LLM 优先、启发式兜底抽取刊名/日期/版次；失败保留〔待辨〕。Agent 写入 `collation_report.document`。
+
+4. **P3 metadata 误标无解释 empty（已修）**  
+   根因：layout 划出区域后 OCR 跑了但可能无字；`mark_transcribed` 静默 `empty`，且 empty 不破坏 `check.ok`。  
+   修复：裁切墨迹检测 → 有墨无字标 `ocr_failed`（破坏 ok + 覆盖可疑 warning）；无墨 `empty` 但带 `empty_reason`，内容标签 empty 必出解释性 warning。  
+   真页抽检（1945-01-01(1).pdf p1，CV layout）：本跑次未划出 metadata 区、14 区均有字；逻辑由单测覆盖 r13 场景。
+
+### 仍待人工复验 / 未动
+
 1. PaddleOCR 当前环境未安装，多引擎交叉在生产需另装依赖后才生效。
-2. 字形仲裁目前对**整块 crop** 做候选选择，尚无真正的单字级检测框切分；冲突密集时精度有限。
-3. Agent 自检是启发式（虚增/萎缩比、今本→今天探针、覆盖清单），不能替代人工回原图。
-4. 端到端仍受 RapidOCR 竖排繁体固有错字率制约；VLM 只兑冲突/低置信，不重做整页转写。
-5. 客户反馈中的「无换行」依赖聚合 prompt 保留栏/段层次，需持续用真页肉眼回归。
-6. 端到端（1945 現代週刊 p1）：已产出誊录稿+校勘报告、有换行层次；`幾十年來`/`開放` 未再被改成「十幾年來/放開」。若 OCR raw 已是「今天」而非「今本」，Agent 探针无法回改——需字符级 crop 仲裁增强后才能兑。目录人名（丁名楠等）仍可能错。
+2. Agent 自检仍是启发式，不能替代人工回原图。
+3. 端到端仍受 RapidOCR 竖排繁体固有错字率制约；VLM 只兑冲突/低置信形近字，不重做整页转写。
+4. 「无换行」依赖聚合 prompt 保留栏/段层次，需真页肉眼回归。
+5. 端到端（1945 現代週刊 p1）人名（丁名楠等）、近似单字裁切兑正率，请阿肖用真页+视觉模型复验。
+6. 报头抽取在无 masthead 标签、刊名被拆到多区时，启发式可能仍〔待辨〕——需真页看校勘报告 document 栏。

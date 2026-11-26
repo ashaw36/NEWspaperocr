@@ -10,6 +10,131 @@ from typing import Dict, List, Sequence
 
 from ai_service import UNCERTAIN_MARK
 
+# 报头 / 刊头区域标签（含中英）
+_MASTHEAD_LABELS = {"masthead", "报头", "刊头", "刊名"}
+
+
+def select_masthead_region(regions: Sequence[Dict]) -> Dict | None:
+    """识别报头 region：label 含 masthead/报头，否则取 order 最靠前且有字的区域。"""
+    labeled = []
+    for region in regions or []:
+        label = str(region.get("label") or "").strip().lower()
+        if label in _MASTHEAD_LABELS or "masthead" in label or "报头" in label:
+            labeled.append(region)
+    if labeled:
+        return sorted(
+            labeled,
+            key=lambda r: int(r.get("order") or 10**9),
+        )[0]
+    # 回退：order 最前且有 raw 文本
+    with_text = [
+        r
+        for r in (regions or [])
+        if str(r.get("raw_text") or r.get("final_region_text") or "").strip()
+    ]
+    if not with_text:
+        return None
+    return sorted(with_text, key=lambda r: int(r.get("order") or 10**9))[0]
+
+
+def extract_document_meta(
+    regions: Sequence[Dict],
+    *,
+    ai=None,
+    filename: str | None = None,
+) -> Dict:
+    """从报头 region 抽取报刊名称 / 出版日期 / 版次。
+
+    抽取失败或不确定时各字段保持〔待辨〕，不得编造。
+    """
+    meta = {
+        "title": UNCERTAIN_MARK,
+        "date": UNCERTAIN_MARK,
+        "edition": UNCERTAIN_MARK,
+        "filename": filename,
+    }
+    region = select_masthead_region(regions)
+    if region is None:
+        return meta
+    raw = str(
+        region.get("raw_text") or region.get("final_region_text") or ""
+    ).strip()
+    if not raw:
+        return meta
+
+    extracted = None
+    if ai is not None and getattr(ai, "available", False):
+        try:
+            extracted = _extract_meta_via_llm(ai, raw)
+        except Exception:
+            extracted = None
+    if not extracted:
+        extracted = _extract_meta_heuristic(raw)
+
+    title = str((extracted or {}).get("title") or "").strip()
+    date = str((extracted or {}).get("date") or "").strip()
+    edition = str((extracted or {}).get("edition") or "").strip()
+    if title and title != UNCERTAIN_MARK:
+        meta["title"] = title
+    if date and date != UNCERTAIN_MARK:
+        meta["date"] = date
+    if edition and edition != UNCERTAIN_MARK:
+        meta["edition"] = edition
+    meta["masthead_region_id"] = region.get("region_id")
+    meta["masthead_raw"] = raw[:200]
+    return meta
+
+
+def _extract_meta_via_llm(ai, raw_text: str) -> Dict:
+    prompt = f"""你是民国报刊档案著录员。根据报头 OCR 原文抽取基本信息。
+
+硬性规则：
+1. 只使用原文中明确出现的文字，禁止编造、补全、现代化。
+2. 不确定就填「{UNCERTAIN_MARK}」。
+3. 日期保留原文纪年（民国/公历都原样保留，不要换算）。
+4. 报刊名称用原文繁体，不要简写改写。
+
+报头原文：
+{raw_text}
+
+只返回 JSON：
+{{"title":"报刊名称或{UNCERTAIN_MARK}","date":"出版日期原文或{UNCERTAIN_MARK}","edition":"版次原文或{UNCERTAIN_MARK}"}}"""
+    if hasattr(ai, "_text_json"):
+        return ai._text_json(prompt, max_tokens=400)
+    raise RuntimeError("ai backend has no _text_json")
+
+
+def _extract_meta_heuristic(raw_text: str) -> Dict:
+    """无 LLM 时的保守启发式：能明确看到的刊名/日期才填，否则待辨。"""
+    text = str(raw_text or "").strip()
+    result = {
+        "title": UNCERTAIN_MARK,
+        "date": UNCERTAIN_MARK,
+        "edition": UNCERTAIN_MARK,
+    }
+    if not text:
+        return result
+    # 常见刊名模式：XX報/刊/新聞 等连续专名
+    title_match = re.search(
+        r"([\u4e00-\u9fff]{2,12}(?:日報|晚報|週刊|周刊|月刊|新聞|報))",
+        text,
+    )
+    if title_match:
+        result["title"] = title_match.group(1)
+    # 民国纪年或公历日期
+    date_match = re.search(
+        r"(民國\s*[〇零一二三四五六七八九十\d]+年\s*[〇零一二三四五六七八九十\d]+月"
+        r"\s*[〇零一二三四五六七八九十\d]+日|"
+        r"\d{2,4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日)",
+        text,
+    )
+    if date_match:
+        result["date"] = re.sub(r"\s+", "", date_match.group(1))
+    edition_match = re.search(r"(第?\s*[〇零一二三四五六七八九十\d]+\s*版)", text)
+    if edition_match:
+        result["edition"] = re.sub(r"\s+", "", edition_match.group(1))
+    return result
+
 
 def build_collation_report(
     *,
