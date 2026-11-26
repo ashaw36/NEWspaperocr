@@ -8,6 +8,10 @@ from glyph_arbiter import (
     GlyphArbiter,
     approximate_char_boxes,
     majority_vote,
+    prepare_digram_crop,
+    prepare_glyph_crop,
+    _maybe_upright_glyph,
+    _upscale_min_side,
 )
 
 
@@ -248,6 +252,48 @@ class GlyphArbiterTests(unittest.TestCase):
         self.assertEqual(UNCERTAIN_MARK, result["text"])
         glyph = (result["decisions"][0].get("arbitration") or {}).get("glyph")
         self.assertEqual(UNCERTAIN_MARK, glyph)
+
+
+class GlyphCropPrepTests(unittest.TestCase):
+    def test_prepare_glyph_crop_upscales_and_uprights_portrait(self):
+        # 竖长小图：模拟未旋转竖排单字
+        image = np.ones((200, 100, 3), dtype=np.uint8) * 240
+        image[20:180, 25:75] = 30
+        crop = prepare_glyph_crop(
+            image,
+            [[25, 20], [75, 20], [75, 180], [25, 180]],
+            min_side=224,
+        )
+        self.assertIsNotNone(crop)
+        self.assertGreaterEqual(min(crop.shape[:2]), 224)
+        # 摆正后应变扁宽（原 160h×50w → 旋转后约 50h×160w 再放大）
+        self.assertGreaterEqual(crop.shape[1], crop.shape[0])
+
+    def test_maybe_upright_skips_landscape(self):
+        wide = np.ones((40, 80, 3), dtype=np.uint8) * 255
+        out = _maybe_upright_glyph(wide)
+        self.assertEqual(out.shape[:2], (40, 80))
+
+    def test_upscale_min_side_lanczos_for_large_factor(self):
+        tiny = np.ones((20, 20, 3), dtype=np.uint8) * 128
+        out = _upscale_min_side(tiny, min_side=160)
+        self.assertEqual(min(out.shape[:2]), 160)
+
+    def test_prepare_digram_crop_stacks_horizontally(self):
+        image = np.ones((120, 60, 3), dtype=np.uint8) * 240
+        image[5:55, 10:50] = 20
+        image[65:115, 10:50] = 20
+        crop = prepare_digram_crop(
+            image,
+            [
+                [[10, 5], [50, 5], [50, 55], [10, 55]],
+                [[10, 65], [50, 65], [50, 115], [10, 115]],
+            ],
+            min_side=160,
+        )
+        self.assertIsNotNone(crop)
+        # 两字横拼后应明显更宽
+        self.assertGreater(crop.shape[1], crop.shape[0])
 
 
 class PaddleWordBoxParseTests(unittest.TestCase):
