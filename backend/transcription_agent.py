@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Sequence
 
 from ai_service import UNCERTAIN_MARK
 from aggregation_quality import score_aggregation
-from collation_report import build_collation_report
+from collation_report import build_collation_report, extract_document_meta
 from coverage import check_coverage
 from glyph_arbiter import GlyphArbiter, majority_vote
 
@@ -90,6 +90,12 @@ class TranscriptionAgent:
             audit[-1]["action"] = audit[-1].get("action") or "finalize-uncertain"
             audit[-1]["finalized_uncertain"] = True
 
+        filename = None
+        if task:
+            filename = task.get("filename") or task.get("name")
+        document_meta = extract_document_meta(
+            current, ai=self.ai, filename=filename
+        )
         report = build_collation_report(
             task=task,
             page_number=page_number,
@@ -97,6 +103,7 @@ class TranscriptionAgent:
             regions=current,
             aggregated=best,
             agent_audit=audit,
+            document_meta=document_meta,
         )
         best = dict(best)
         best["agent_audit"] = audit
@@ -124,7 +131,16 @@ class TranscriptionAgent:
         corrected = str(aggregated.get("corrected_text") or "")
         corr_compact = _compact(corrected)
 
-        if raw_compact and corr_compact:
+        if coverage and coverage.get("check"):
+            check = coverage["check"]
+        elif coverage and coverage.get("regions"):
+            check = check_coverage(coverage["regions"])
+        else:
+            check = None
+
+        # 整页字符比仅在 raw 覆盖完整时才作虚增信号。
+        # columnwise OCR 常漏区/漏字，LLM 忠实补全会把比值抬到 1.9+，那是补全不是虚增。
+        if raw_compact and corr_compact and _raw_coverage_complete(coverage, check):
             ratio = len(corr_compact) / max(1, len(raw_compact))
             if ratio > INFLATION_RATIO:
                 issues.append(
@@ -164,12 +180,6 @@ class TranscriptionAgent:
         if unresolved_conflicts:
             issues.append(f"仍有 {unresolved_conflicts} 处引擎冲突未仲裁")
 
-        if coverage and coverage.get("check"):
-            check = coverage["check"]
-        elif coverage and coverage.get("regions"):
-            check = check_coverage(coverage["regions"])
-        else:
-            check = None
         if check and not check.get("ok"):
             if check.get("missing_regions"):
                 issues.append(f"覆盖缺失 {check['missing_regions']} 个区域")
@@ -267,3 +277,31 @@ class TranscriptionAgent:
 
 def _compact(text: str) -> str:
     return "".join(ch for ch in str(text or "") if not ch.isspace())
+
+
+def _raw_coverage_complete(coverage: Dict | None, check: Dict | None) -> bool:
+    """raw 覆盖是否完整：无 empty / missing / pending 区域才视为完整。
+
+    有空区或未核区时，誊录稿长于 raw 更可能是忠实补全，不能当虚增。
+    """
+    if check is None and not coverage:
+        # 无覆盖信息时不启用整页字符比虚增判据，避免误报空转
+        return False
+    check = check or {}
+    if int(check.get("missing_regions") or 0) > 0:
+        return False
+    if int(check.get("pending_regions") or 0) > 0:
+        return False
+    if int(check.get("empty_regions") or 0) > 0:
+        return False
+    if int(check.get("ocr_failed_regions") or 0) > 0:
+        return False
+    regions = (coverage or {}).get("regions") or []
+    for entry in regions:
+        status = str(entry.get("status") or "")
+        if status in {"empty", "missing", "pending", "ocr_failed"}:
+            return False
+    # check.ok 且无 empty 才算完整；仅 ok=True 不够（empty 不破坏 ok）
+    if regions:
+        return True
+    return bool(check.get("ok")) and int(check.get("empty_regions") or 0) == 0
