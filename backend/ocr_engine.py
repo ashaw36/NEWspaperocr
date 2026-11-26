@@ -103,6 +103,74 @@ def _compact_for_align(text: str) -> str:
     return "".join(ch for ch in str(text or "") if not ch.isspace())
 
 
+def _paddle_line_chars(
+    words, boxes, *, line_score: float
+) -> List[Dict]:
+    """把 text_word + text_word_boxes 规范成 chars[]。
+
+    每字：``{char, bbox_xyxy, bbox, line_score, index, bbox_source}``。
+    ``bbox_source`` 固定为 ``paddle_word_box``。
+    """
+    if words is None or boxes is None:
+        return []
+    # text_word 可能是字符列表，或整行字符串列表；统一成单字序列
+    chars: List[str] = []
+    if isinstance(words, str):
+        chars = list(words)
+    elif isinstance(words, (list, tuple)):
+        for item in words:
+            token = str(item or "")
+            if len(token) == 1:
+                chars.append(token)
+            else:
+                chars.extend(list(token))
+    else:
+        return []
+
+    box_list = list(boxes) if isinstance(boxes, (list, tuple)) else []
+    if not chars or not box_list:
+        return []
+    # 字数与框数不一致时截到较短一侧，避免错位
+    n = min(len(chars), len(box_list))
+    entries: List[Dict] = []
+    for i in range(n):
+        xyxy = _as_xyxy(box_list[i])
+        if xyxy is None:
+            continue
+        x0, y0, x1, y1 = xyxy
+        entries.append(
+            {
+                "char": chars[i],
+                "bbox_xyxy": [x0, y0, x1, y1],
+                "bbox": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                "line_score": float(line_score),
+                "index": i,
+                "bbox_source": "paddle_word_box",
+            }
+        )
+    return entries
+
+
+def _as_xyxy(box) -> list[float] | None:
+    """支持 [x1,y1,x2,y2] 或四点多边形 → xyxy。"""
+    if box is None:
+        return None
+    arr = np.asarray(box, dtype=np.float32)
+    if arr.ndim == 1 and arr.size >= 4:
+        x0, y0, x1, y1 = [float(v) for v in arr[:4]]
+    elif arr.ndim == 2 and arr.shape[0] >= 2 and arr.shape[1] >= 2:
+        xs = arr[:, 0]
+        ys = arr[:, 1]
+        x0, y0, x1, y1 = float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+    else:
+        return None
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return [x0, y0, x1, y1]
+
+
 class OCREngine:
     def __init__(
         self,
@@ -114,7 +182,7 @@ class OCREngine:
         self.use_gpu = use_gpu
         self.requested_backend = backend.strip().lower()
         self.paddle_version = paddle_version or os.getenv(
-            "OCR_PADDLE_VERSION", "PP-OCRv5"
+            "OCR_PADDLE_VERSION", "PP-OCRv6"
         )
         self._paddle_lock = threading.Lock()
         self.backend = "unavailable"
@@ -273,7 +341,7 @@ class OCREngine:
                 blocks = self._rapid_blocks(raw or [])
             elif callable(getattr(self.ocr, "predict", None)):
                 with self._paddle_lock:
-                    raw = self.ocr.predict(source)
+                    raw = self._paddle_predict(source)
                 blocks = self._paddle_v3_blocks(raw)
             else:
                 with self._paddle_lock:
@@ -338,6 +406,11 @@ class OCREngine:
             # 对应 OpenCV ROTATE_90_CLOCKWISE 的逆映射。
             for block in blocks:
                 block["bbox"] = self._map_bbox_from_rotate_90_cw(block["bbox"], orig_h)
+                if block.get("chars"):
+                    block["chars"] = [
+                        _map_char_entry_from_rotate_90_cw(entry, orig_h)
+                        for entry in block["chars"]
+                    ]
 
         # 原图空间按阅读方向排序（仅作提示；最终顺序由 AI 判定）
         blocks = self._sort(blocks, direction)
@@ -367,6 +440,14 @@ class OCREngine:
         """Map a 4-point polygon from 90°-CW rotated space back to original image."""
         return [[float(yr), float(orig_h - xr)] for xr, yr in bbox]
 
+    def _paddle_predict(self, source):
+        """Paddle predict；优先开 return_word_box 拿真单字框。"""
+        predict = self.ocr.predict
+        try:
+            return predict(source, return_word_box=True)
+        except TypeError:
+            return predict(source)
+
     def _ocr_to_blocks(self, image: np.ndarray) -> List[Dict]:
         """Run the configured OCR backend on an image array; return raw blocks."""
         if self.backend == "rapidocr":
@@ -374,7 +455,7 @@ class OCREngine:
             return self._rapid_blocks(raw or [])
         if callable(getattr(self.ocr, "predict", None)):
             with self._paddle_lock:
-                raw = self.ocr.predict(image)
+                raw = self._paddle_predict(image)
             return self._paddle_v3_blocks(raw)
         with self._paddle_lock:
             raw = self.ocr.ocr(image, cls=True)
@@ -437,6 +518,13 @@ class OCREngine:
             if polygons is None:
                 continue
 
+            text_words = payload.get("text_word")
+            text_word_boxes = payload.get("text_word_boxes")
+            if not isinstance(text_words, list):
+                text_words = None
+            if not isinstance(text_word_boxes, list):
+                text_word_boxes = None
+
             for index, text in enumerate(texts):
                 if index >= len(polygons) or not str(text).strip():
                     continue
@@ -450,16 +538,26 @@ class OCREngine:
                 if points.ndim != 2 or points.shape[1] < 2:
                     continue
                 confidence = float(scores[index]) if index < len(scores) else 0.0
-                blocks.append(
-                    {
-                        "block_id": len(blocks) + 1,
-                        "text": str(text),
-                        "confidence": confidence,
-                        "bbox": [
-                            [float(point[0]), float(point[1])] for point in points
-                        ],
-                    }
+                chars = _paddle_line_chars(
+                    text_words[index] if text_words and index < len(text_words) else None,
+                    (
+                        text_word_boxes[index]
+                        if text_word_boxes and index < len(text_word_boxes)
+                        else None
+                    ),
+                    line_score=confidence,
                 )
+                block = {
+                    "block_id": len(blocks) + 1,
+                    "text": str(text),
+                    "confidence": confidence,
+                    "bbox": [
+                        [float(point[0]), float(point[1])] for point in points
+                    ],
+                }
+                if chars:
+                    block["chars"] = chars
+                blocks.append(block)
         return blocks
 
     def _sort(self, blocks: List[Dict], direction: str) -> List[Dict]:
@@ -474,6 +572,28 @@ class OCREngine:
                 blocks, key=lambda block: (-center(block)[0], center(block)[1])
             )
         return sorted(blocks, key=lambda block: (center(block)[1], center(block)[0]))
+
+
+def _map_char_entry_from_rotate_90_cw(entry: Dict, orig_h: int) -> Dict:
+    """把单字框从 90°CW 旋转空间映回原图，同步 bbox / bbox_xyxy。"""
+    mapped = dict(entry)
+    bbox = entry.get("bbox")
+    if bbox:
+        quad = OCREngine._map_bbox_from_rotate_90_cw(bbox, orig_h)
+        mapped["bbox"] = quad
+        xs = [p[0] for p in quad]
+        ys = [p[1] for p in quad]
+        mapped["bbox_xyxy"] = [min(xs), min(ys), max(xs), max(ys)]
+    elif entry.get("bbox_xyxy"):
+        x0, y0, x1, y1 = [float(v) for v in entry["bbox_xyxy"][:4]]
+        quad = OCREngine._map_bbox_from_rotate_90_cw(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], orig_h
+        )
+        mapped["bbox"] = quad
+        xs = [p[0] for p in quad]
+        ys = [p[1] for p in quad]
+        mapped["bbox_xyxy"] = [min(xs), min(ys), max(xs), max(ys)]
+    return mapped
 
 
 def prepare_crop_for_ocr(
