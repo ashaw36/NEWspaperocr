@@ -96,19 +96,19 @@ class GlyphArbiterTests(unittest.TestCase):
         self.assertGreaterEqual(x0, 49)
 
     def test_char_level_arbitrates_jinben_to_jintian(self):
-        """低置信块「今天」中形近「天」应能兑回「本」（候选内，不编造）。"""
+        """低置信块「今天」digram 候选应能兑回「今本」（候选内，不编造）。"""
         ai = Mock()
         ai.supports_vision = True
 
         def _vision(_path, prompt, max_tokens=400):
-            # 只在候选含「本」时选本；否则待辨——禁止编造
+            if "今本" in prompt:
+                return {"glyph": "今本", "confidence": 0.93, "reason": "下部非一大"}
             if "本" in prompt:
                 return {"glyph": "本", "confidence": 0.93, "reason": "下部非一大"}
             return {"glyph": UNCERTAIN_MARK, "confidence": 0.2, "reason": "不清"}
 
         ai._vision_json = Mock(side_effect=_vision)
         arbiter = GlyphArbiter(ai, min_confidence=0.75)
-        # 合成一块低置信「今天」图（白底即可，VLM 已 mock）
         image = np.ones((40, 120, 3), dtype=np.uint8) * 255
         block = {
             "text": "今天",
@@ -121,7 +121,7 @@ class GlyphArbiterTests(unittest.TestCase):
         self.assertEqual("今本", result["text"])
         self.assertTrue(result["decisions"])
         self.assertEqual("approximate", result["bbox_source"])
-        # 候选外编造必须被拒绝：再测一次
+        # 候选外编造必须被拒绝
         ai._vision_json = Mock(
             return_value={"glyph": "编造", "confidence": 0.99, "reason": "猜"}
         )
@@ -133,10 +133,143 @@ class GlyphArbiterTests(unittest.TestCase):
                 "bbox": [[0, 0], [120, 0], [120, 40], [0, 40]],
             },
         )
-        # 编造被拒 → 保持原字或〔待辨〕，不得变成编造
         self.assertNotIn("编造", rejected["text"])
         for item in rejected["decisions"]:
             self.assertNotEqual("编造", (item.get("arbitration") or {}).get("glyph"))
+
+    def test_high_confidence_jintian_forced_with_paddle_boxes(self):
+        """行分 0.937 的「今天」+ 真字框：形近强制入队并兑正。"""
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={"glyph": "今本", "confidence": 0.91, "reason": "木字底"}
+        )
+        arbiter = GlyphArbiter(ai, min_confidence=0.75)
+        image = np.ones((40, 80, 3), dtype=np.uint8) * 255
+        block = {
+            "text": "今天",
+            "confidence": 0.937,
+            "bbox": [[0, 0], [80, 0], [80, 40], [0, 40]],
+            "chars": [
+                {
+                    "char": "今",
+                    "index": 0,
+                    "bbox_xyxy": [0, 0, 40, 40],
+                    "bbox": [[0, 0], [40, 0], [40, 40], [0, 40]],
+                    "line_score": 0.937,
+                    "bbox_source": "paddle_word_box",
+                },
+                {
+                    "char": "天",
+                    "index": 1,
+                    "bbox_xyxy": [40, 0, 80, 40],
+                    "bbox": [[40, 0], [80, 0], [80, 40], [40, 40]],
+                    "line_score": 0.937,
+                    "bbox_source": "paddle_word_box",
+                },
+            ],
+        }
+        result = arbiter.arbitrate_low_confidence_chars(
+            image, block, direction="horizontal-ltr", force_confusable=True
+        )
+        self.assertEqual("今本", result["text"])
+        self.assertEqual("paddle_word_box", result["bbox_source"])
+        self.assertTrue(result["decisions"])
+        self.assertIn("confusable_digram", result["decisions"][0].get("triggers") or [])
+        ai._vision_json.assert_called()
+
+    def test_kaifang_fanggai_candidate_arbitration(self):
+        """「放開」digram 候选约束仲裁兑回「開放」。"""
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={"glyph": "開放", "confidence": 0.88, "reason": "門字框"}
+        )
+        arbiter = GlyphArbiter(ai)
+        image = np.ones((40, 80, 3), dtype=np.uint8) * 255
+        block = {
+            "text": "放開",
+            "confidence": 0.95,
+            "bbox": [[0, 0], [80, 0], [80, 40], [0, 40]],
+            "chars": [
+                {
+                    "char": "放",
+                    "index": 0,
+                    "bbox": [[0, 0], [40, 0], [40, 40], [0, 40]],
+                    "bbox_xyxy": [0, 0, 40, 40],
+                    "bbox_source": "paddle_word_box",
+                    "line_score": 0.95,
+                },
+                {
+                    "char": "開",
+                    "index": 1,
+                    "bbox": [[40, 0], [80, 0], [80, 40], [40, 40]],
+                    "bbox_xyxy": [40, 0, 80, 40],
+                    "bbox_source": "paddle_word_box",
+                    "line_score": 0.95,
+                },
+            ],
+        }
+        result = arbiter.arbitrate_low_confidence_chars(image, block)
+        self.assertEqual("開放", result["text"])
+        self.assertEqual("paddle_word_box", result["bbox_source"])
+
+    def test_uncertain_not_backfilled_with_fluent(self):
+        """VLM 低置信 →〔待辨〕，不回填通顺字。"""
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={"glyph": "今天", "confidence": 0.4, "reason": "不清"}
+        )
+        arbiter = GlyphArbiter(ai, min_confidence=0.75)
+        image = np.ones((40, 80, 3), dtype=np.uint8) * 255
+        block = {
+            "text": "今天",
+            "confidence": 0.937,
+            "bbox": [[0, 0], [80, 0], [80, 40], [0, 40]],
+            "chars": [
+                {
+                    "char": "今",
+                    "index": 0,
+                    "bbox": [[0, 0], [40, 0], [40, 40], [0, 40]],
+                    "bbox_source": "paddle_word_box",
+                    "line_score": 0.937,
+                },
+                {
+                    "char": "天",
+                    "index": 1,
+                    "bbox": [[40, 0], [80, 0], [80, 40], [40, 40]],
+                    "bbox_source": "paddle_word_box",
+                    "line_score": 0.937,
+                },
+            ],
+        }
+        result = arbiter.arbitrate_low_confidence_chars(image, block)
+        self.assertEqual(UNCERTAIN_MARK, result["text"])
+        glyph = (result["decisions"][0].get("arbitration") or {}).get("glyph")
+        self.assertEqual(UNCERTAIN_MARK, glyph)
+
+
+class PaddleWordBoxParseTests(unittest.TestCase):
+    def test_paddle_v3_blocks_attach_chars(self):
+        from ocr_engine import OCREngine
+
+        payload = {
+            "rec_texts": ["今天"],
+            "rec_scores": [0.937],
+            "rec_polys": [[[0, 0], [80, 0], [80, 40], [0, 40]]],
+            "text_word": [["今", "天"]],
+            "text_word_boxes": [[[0, 0, 40, 40], [40, 0, 80, 40]]],
+            "return_word_box": True,
+        }
+        blocks = OCREngine._paddle_v3_blocks(OCREngine.__new__(OCREngine), [payload])
+        self.assertEqual(1, len(blocks))
+        chars = blocks[0].get("chars") or []
+        self.assertEqual(2, len(chars))
+        self.assertEqual("今", chars[0]["char"])
+        self.assertEqual("paddle_word_box", chars[0]["bbox_source"])
+        self.assertEqual([0.0, 0.0, 40.0, 40.0], chars[0]["bbox_xyxy"])
+        self.assertEqual(0.937, chars[0]["line_score"])
 
 
 if __name__ == "__main__":
