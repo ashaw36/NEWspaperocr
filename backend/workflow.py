@@ -17,6 +17,7 @@ from collation_report import write_collation_report
 from column_segmenter import segment_columns
 from correction import apply_page_correction, get_corrector
 from coverage import build_region_index, check_coverage, mark_transcribed
+from failure_gate import evaluate_region
 from glyph_arbiter import GlyphArbiter, majority_vote
 from image_io import read_image, write_image
 from layout_engine import LayoutEngine
@@ -991,7 +992,19 @@ class DocumentWorkflow:
                 text, arbitrations = self._apply_glyph_arbitration(
                     prepared, text, conflicts, arbiter
                 )
-            # 单引擎形近误识：对低置信块做近似单字仲裁（无真单字框）
+            ink_ratio = self._ink_ratio(crop)
+            has_ink = ink_ratio >= 0.004
+            label = region.get("label") or "body"
+            # P1 FailureGate：A 大段失败 / B 单字可疑（形近无视置信度）
+            gate = evaluate_region(
+                text,
+                has_ink=has_ink,
+                confidence=recognition.get("confidence") or 0.0,
+                blocks=recognition.get("text_blocks") or [],
+                conflicts=conflicts,
+                label=label,
+            )
+            # B：形近强制 + 引擎真字框仲裁（近似均分仅 fallback）
             if arbiter is not None and arbiter.available:
                 text, char_arbs = self._apply_char_glyph_arbitration(
                     prepared,
@@ -1002,11 +1015,8 @@ class DocumentWorkflow:
                 )
                 if char_arbs:
                     arbitrations = list(arbitrations) + char_arbs
-            ink_ratio = self._ink_ratio(crop)
-            has_ink = ink_ratio >= 0.004
             empty_reason = None
             if not str(text or "").strip():
-                label = region.get("label") or "body"
                 if has_ink:
                     empty_reason = (
                         f"区域 {region_id}(label={label}) 裁切有墨迹"
@@ -1016,11 +1026,21 @@ class DocumentWorkflow:
                     empty_reason = (
                         f"区域 {region_id}(label={label}) 裁切无墨迹，确认为空区"
                     )
+            quality = dict(recognition.get("quality") or {})
+            if gate.get("segment_failed"):
+                flags = list(quality.get("flags") or [])
+                if "segment-failed" not in flags:
+                    flags.append("segment-failed")
+                if gate.get("ocr_failed") and "ocr-failed" not in flags:
+                    flags.append("ocr-failed")
+                quality["flags"] = flags
+                if gate.get("ocr_failed"):
+                    quality["status"] = "needs_review"
             mapped.append(
                 {
                     "region_id": region_id,
                     "order": int(region.get("order") or index),
-                    "label": region.get("label") or "body",
+                    "label": label,
                     "article_id": region.get("article_id") or f"article-{region_id}",
                     "direction": direction,
                     "bbox": region.get("bbox"),
@@ -1028,7 +1048,7 @@ class DocumentWorkflow:
                     "raw_text": text,
                     "final_region_text": text,
                     "confidence": recognition.get("confidence") or 0.0,
-                    "quality": recognition.get("quality"),
+                    "quality": quality,
                     "text_blocks": page_blocks,
                     "crop_url": f"/api/tasks/{task_id}/crops/{crop_path.name}",
                     "engines": recognition.get("engines")
@@ -1039,6 +1059,15 @@ class DocumentWorkflow:
                     "has_ink": has_ink,
                     "ink_ratio": round(ink_ratio, 5),
                     "empty_reason": empty_reason,
+                    "failure_gate": {
+                        "segment_failed": gate.get("segment_failed"),
+                        "ocr_failed": gate.get("ocr_failed"),
+                        "triggers": gate.get("triggers") or [],
+                        "check_flags": gate.get("check_flags") or [],
+                        "suspect_count": gate.get("suspect_count") or 0,
+                        "metrics": gate.get("metrics") or {},
+                    },
+                    "ocr_failed": bool(gate.get("ocr_failed")),
                 }
             )
         return mapped
@@ -1113,7 +1142,7 @@ class DocumentWorkflow:
         *,
         direction: str = "horizontal-ltr",
     ) -> tuple[str, List[Dict]]:
-        """对低置信 OCR 块做近似单字形近仲裁（今本/今天 等单引擎误识）。"""
+        """形近强制 + 真字框优先的单字/digram 仲裁（今本/今天 等）。"""
         if not text_blocks:
             # 无块信息时把整段当一块
             text_blocks = [
@@ -1132,20 +1161,19 @@ class DocumentWorkflow:
                 }
             ]
         all_decisions: List[Dict] = []
-        # 按块依次仲裁；块文本拼接后若与 region text 不一致，以仲裁后块文本重建
         rebuilt_parts: List[str] = []
         for block in text_blocks:
             block_text = str(block.get("text") or "")
             if not block_text.strip():
                 rebuilt_parts.append(block_text)
                 continue
+            # force_confusable=True：形近命中无视行分（「今天」0.937 必进）
             result = arbiter.arbitrate_low_confidence_chars(
-                crop_image, block, direction=direction
+                crop_image, block, direction=direction, force_confusable=True
             )
             decisions = result.get("decisions") or []
             if decisions:
                 all_decisions.extend(decisions)
-                # 尽量保留原空白：仅替换非空白字符序列
                 compact_new = result.get("text") or ""
                 rebuilt_parts.append(_rebuild_with_spaces(block_text, compact_new))
             else:
@@ -1174,16 +1202,49 @@ class DocumentWorkflow:
         blocks: List[Dict], pixel_box: Dict, direction: str
     ) -> List[Dict]:
         """把裁剪（及竖排旋转）坐标系下的 bbox 映射回整页像素坐标。"""
+        from ocr_engine import _map_char_entry_from_rotate_90_cw
+
         ox = int(pixel_box["x"])
         oy = int(pixel_box["y"])
         crop_h = int(pixel_box["height"])
         mapped: List[Dict] = []
         for block in blocks:
             bbox = block.get("bbox") or []
-            if direction == "vertical-rtl" and bbox:
-                bbox = OCREngine._map_bbox_from_rotate_90_cw(bbox, crop_h)
+            chars = list(block.get("chars") or [])
+            if direction == "vertical-rtl":
+                if bbox:
+                    bbox = OCREngine._map_bbox_from_rotate_90_cw(bbox, crop_h)
+                if chars:
+                    chars = [
+                        _map_char_entry_from_rotate_90_cw(entry, crop_h)
+                        for entry in chars
+                    ]
             page_bbox = [[float(point[0]) + ox, float(point[1]) + oy] for point in bbox]
-            mapped.append({**block, "bbox": page_bbox})
+            page_chars = []
+            for entry in chars:
+                mapped_entry = dict(entry)
+                entry_bbox = entry.get("bbox") or []
+                if entry_bbox:
+                    mapped_entry["bbox"] = [
+                        [float(point[0]) + ox, float(point[1]) + oy]
+                        for point in entry_bbox
+                    ]
+                    xs = [p[0] for p in mapped_entry["bbox"]]
+                    ys = [p[1] for p in mapped_entry["bbox"]]
+                    mapped_entry["bbox_xyxy"] = [min(xs), min(ys), max(xs), max(ys)]
+                elif entry.get("bbox_xyxy"):
+                    raw = [float(v) for v in entry["bbox_xyxy"][:4]]
+                    mapped_entry["bbox_xyxy"] = [
+                        raw[0] + ox,
+                        raw[1] + oy,
+                        raw[2] + ox,
+                        raw[3] + oy,
+                    ]
+                page_chars.append(mapped_entry)
+            out = {**block, "bbox": page_bbox}
+            if page_chars:
+                out["chars"] = page_chars
+            mapped.append(out)
         return mapped
 
     @staticmethod
