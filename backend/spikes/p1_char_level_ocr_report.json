@@ -1,0 +1,1353 @@
+{
+  "started_at": "2026-11-26 11:46:20",
+  "pdf": "/Users/ashaw/Documents/报纸OCR/1945-01-01(1).pdf",
+  "tmp": "/tmp/p1_char_ocr_spike",
+  "page": {
+    "path": "/tmp/p1_char_ocr_spike/page_001.png",
+    "shape": [
+      1670,
+      1138,
+      3
+    ]
+  },
+  "q1_paddle": {
+    "engine": "paddleocr",
+    "init_ok": true,
+    "top_level_keys": [
+      "dt_polys",
+      "input_path",
+      "model_settings",
+      "page_index",
+      "rec_boxes",
+      "rec_polys",
+      "rec_scores",
+      "rec_texts",
+      "return_word_box",
+      "text_det_params",
+      "text_rec_score_thresh",
+      "text_type",
+      "textline_orientation_angles"
+    ],
+    "char_like_keys": [
+      {
+        "path": "result[0].return_word_box",
+        "key": "return_word_box",
+        "type": "bool",
+        "shape_or_len": null,
+        "preview": false
+      }
+    ],
+    "has_true_char_bbox": false,
+    "has_true_char_confidence": false,
+    "normalized_block_count": 57,
+    "normalized_blocks_sample": [
+      {
+        "block_id": 1,
+        "text": "現代週刊",
+        "confidence": 0.8367314338684082,
+        "bbox": [
+          [
+            777.0,
+            29.0
+          ],
+          [
+            1138.0,
+            28.0
+          ],
+          [
+            1138.0,
+            1285.0
+          ],
+          [
+            781.0,
+            1286.0
+          ]
+        ]
+      },
+      {
+        "block_id": 2,
+        "text": "八年之痛苦矣然而民國之建設一日不完全則人民之痛苦一日不息而國",
+        "confidence": 0.9989305734634399,
+        "bbox": [
+          [
+            23.0,
+            102.0
+          ],
+          [
+            66.0,
+            102.0
+          ],
+          [
+            67.0,
+            1246.0
+          ],
+          [
+            24.0,
+            1246.0
+          ]
+        ]
+      },
+      {
+        "block_id": 3,
+        "text": "世界那是今日的臺灣所很需要的",
+        "confidence": 0.9964421987533569,
+        "bbox": [
+          [
+            151.0,
+            102.0
+          ],
+          [
+            192.0,
+            102.0
+          ],
+          [
+            194.0,
+            658.0
+          ],
+          [
+            153.0,
+            658.0
+          ]
+        ]
+      }
+    ],
+    "raw_kept_for_compare": true
+  },
+  "q1_rapid": {
+    "engine": "rapidocr",
+    "elapse": [
+      0.11864949995651841,
+      0.02812814712524414,
+      0.6080188751220703
+    ],
+    "raw_item_arity": [
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3
+    ],
+    "sample_items": [
+      {
+        "len": 3,
+        "types": [
+          "list",
+          "str",
+          "float"
+        ],
+        "bbox_shape": [
+          4,
+          2
+        ],
+        "text": "八年之痛苦矣。然而民國之建一日不完全，人民之痛苦一日不息，而",
+        "score": 0.949228807290395,
+        "extra_fields": 0
+      },
+      {
+        "len": 3,
+        "types": [
+          "list",
+          "str",
+          "float"
+        ],
+        "bbox_shape": [
+          4,
+          2
+        ],
+        "text": "完成。總理一所以由革命而造成此有破無建設之局，致使中國人民受此",
+        "score": 0.9201814628416493,
+        "extra_fields": 0
+      },
+      {
+        "len": 3,
+        "types": [
+          "list",
+          "str",
+          "float"
+        ],
+        "bbox_shape": [
+          4,
+          2
+        ],
+        "text": "于世界的思想知識、",
+        "score": 0.9504884084065756,
+        "extra_fields": 0
+      },
+      {
+        "len": 3,
+        "types": [
+          "list",
+          "str",
+          "float"
+        ],
+        "bbox_shape": [
+          4,
+          2
+        ],
+        "text": "於世界、有深切的識。",
+        "score": 0.9455720365047455,
+        "extra_fields": 0
+      },
+      {
+        "len": 3,
+        "types": [
+          "list",
+          "str",
+          "float"
+        ],
+        "bbox_shape": [
+          4,
+          2
+        ],
+        "text": "所以灣與中國，",
+        "score": 0.7857139834335872,
+        "extra_fields": 0
+      }
+    ],
+    "has_true_char_bbox": false,
+    "has_true_char_confidence": false,
+    "normalized_block_count": 79,
+    "normalized_blocks_sample": [
+      {
+        "block_id": 1,
+        "text": "八年之痛苦矣。然而民國之建一日不完全，人民之痛苦一日不息，而",
+        "confidence": 0.949228807290395,
+        "bbox": [
+          [
+            25.0,
+            105.0
+          ],
+          [
+            67.0,
+            105.0
+          ],
+          [
+            68.0,
+            1248.0
+          ],
+          [
+            26.0,
+            1248.0
+          ]
+        ]
+      },
+      {
+        "block_id": 2,
+        "text": "完成。總理一所以由革命而造成此有破無建設之局，致使中國人民受此",
+        "confidence": 0.9201814628416493,
+        "bbox": [
+          [
+            66.0,
+            105.0
+          ],
+          [
+            112.0,
+            105.0
+          ],
+          [
+            112.0,
+            1248.0
+          ],
+          [
+            66.0,
+            1248.0
+          ]
+        ]
+      },
+      {
+        "block_id": 3,
+        "text": "于世界的思想知識、",
+        "confidence": 0.9504884084065756,
+        "bbox": [
+          [
+            192.0,
+            105.0
+          ],
+          [
+            236.0,
+            104.0
+          ],
+          [
+            239.0,
+            418.0
+          ],
+          [
+            196.0,
+            419.0
+          ]
+        ]
+      }
+    ]
+  },
+  "q1_conclusion": {
+    "paddle_default_char_bbox": false,
+    "paddle_return_word_box_api": true,
+    "paddle_fields_when_enabled": [
+      "text_word",
+      "text_word_boxes"
+    ],
+    "paddle_true_char_bbox_with_flag": true,
+    "paddle_true_char_confidence": false,
+    "rapid_true_char_bbox": false,
+    "rapid_true_char_confidence": false,
+    "word_box_quality": {
+      "char_box_len_mismatches": 0,
+      "adjacent_overlap_gt50_ratio": 0.0034,
+      "note": "正文竖排字框基本可用；报头大字框偏大但仍可裁切"
+    },
+    "fallback_if_no_word_box": "行 bbox + 墨迹投影切分；或均分近似（现有 GlyphArbiter）",
+    "evidence_keys_default": [
+      "dt_polys",
+      "input_path",
+      "model_settings",
+      "page_index",
+      "rec_boxes",
+      "rec_polys",
+      "rec_scores",
+      "rec_texts",
+      "return_word_box",
+      "text_det_params",
+      "text_rec_score_thresh",
+      "text_type",
+      "textline_orientation_angles"
+    ]
+  },
+  "q2_compare": {
+    "paddle": {
+      "stats": {
+        "block_count": 57,
+        "char_count": 659,
+        "avg_chars_per_block": 11.561,
+        "single_char_block_ratio": 0.088,
+        "le2_char_block_ratio": 0.211,
+        "median_chars_per_block": 7.0,
+        "mean_confidence": 0.8936,
+        "p10_confidence": 0.7166
+      },
+      "confusable": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 1
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 1,
+          "wrong_count": 0
+        }
+      ],
+      "han_ratio": 0.9575,
+      "avg_han_run": 10.879,
+      "top_blocks": [
+        {
+          "text": "八年之痛苦矣然而民國之建設一日不完全則人民之痛苦一日不息而國",
+          "confidence": 0.9989,
+          "chars": 30
+        },
+        {
+          "text": "以限制他們爲了使臺胞「皇民化幾十年來把臺胞幽禁在很窄狹的思想",
+          "confidence": 0.9956,
+          "chars": 30
+        },
+        {
+          "text": "凡是外來的思想知識日本政府認爲有得於他的統治的都禁他輸入到臺",
+          "confidence": 0.9759,
+          "chars": 30
+        },
+        {
+          "text": "于世界的思想知識充分的介紹到臺灣使臺胞能深切的認識中國認識",
+          "confidence": 0.9994,
+          "chars": 29
+        },
+        {
+          "text": "復了臺灣是中華民國的一部分而中華民國是全世界盟國中的一分子",
+          "confidence": 0.9989,
+          "chars": 29
+        },
+        {
+          "text": "知識的樊籠中不許他們窺見中國不許他們窺見世界因此臺胞對於中",
+          "confidence": 0.9977,
+          "chars": 29
+        }
+      ]
+    },
+    "rapid": {
+      "stats": {
+        "block_count": 79,
+        "char_count": 597,
+        "avg_chars_per_block": 7.557,
+        "single_char_block_ratio": 0.253,
+        "le2_char_block_ratio": 0.38,
+        "median_chars_per_block": 5.0,
+        "mean_confidence": 0.8671,
+        "p10_confidence": 0.71
+      },
+      "confusable": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 0,
+          "wrong_count": 0
+        }
+      ],
+      "han_ratio": 0.8543,
+      "avg_han_run": 4.811,
+      "top_blocks": [
+        {
+          "text": "復了、臺灣是中華民國的一部分、而中華民國是全世界盟國中的一分子、",
+          "confidence": 0.9026,
+          "chars": 32
+        },
+        {
+          "text": "完成。總理一所以由革命而造成此有破無建設之局，致使中國人民受此",
+          "confidence": 0.9202,
+          "chars": 31
+        },
+        {
+          "text": "八年之痛苦矣。然而民國之建一日不完全，人民之痛苦一日不息，而",
+          "confidence": 0.9492,
+          "chars": 30
+        },
+        {
+          "text": "破壤是革命過程中的一段、破之後、必须之以建設，革命才能",
+          "confidence": 0.8785,
+          "chars": 27
+        },
+        {
+          "text": "日本政府治灣、在思想、知識方面、實行封政策、關主義。",
+          "confidence": 0.9005,
+          "chars": 26
+        },
+        {
+          "text": "、社會、學術、思想的演進如何、他們很少知道的機會。",
+          "confidence": 0.9198,
+          "chars": 25
+        }
+      ]
+    },
+    "cross_engine": {
+      "char_set_jaccard": 0.5848,
+      "align_conflict_count": 705,
+      "align_char_count": 927,
+      "align_conflict_rate": 0.7605,
+      "conflict_sample": [
+        {
+          "index": 0,
+          "char": "現",
+          "engines": {
+            "paddle": "現",
+            "rapid": ""
+          },
+          "conflict": true,
+          "candidates": [
+            "現"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 1,
+          "char": "代",
+          "engines": {
+            "paddle": "代",
+            "rapid": ""
+          },
+          "conflict": true,
+          "candidates": [
+            "代"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 2,
+          "char": "週",
+          "engines": {
+            "paddle": "週",
+            "rapid": ""
+          },
+          "conflict": true,
+          "candidates": [
+            "週"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 3,
+          "char": "刊",
+          "engines": {
+            "paddle": "刊",
+            "rapid": ""
+          },
+          "conflict": true,
+          "candidates": [
+            "刊"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 10,
+          "char": "。",
+          "engines": {
+            "paddle": "",
+            "rapid": "。"
+          },
+          "conflict": true,
+          "candidates": [
+            "。"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 17,
+          "char": "設",
+          "engines": {
+            "paddle": "設",
+            "rapid": ""
+          },
+          "conflict": true,
+          "candidates": [
+            "設"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 23,
+          "char": "則",
+          "engines": {
+            "paddle": "則",
+            "rapid": "，"
+          },
+          "conflict": true,
+          "candidates": [
+            "則",
+            "，"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 33,
+          "char": "，",
+          "engines": {
+            "paddle": "",
+            "rapid": "，"
+          },
+          "conflict": true,
+          "candidates": [
+            "，"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 35,
+          "char": "完",
+          "engines": {
+            "paddle": "",
+            "rapid": "完"
+          },
+          "conflict": true,
+          "candidates": [
+            "完"
+          ],
+          "confidence_hint": "low"
+        },
+        {
+          "index": 36,
+          "char": "成",
+          "engines": {
+            "paddle": "",
+            "rapid": "成"
+          },
+          "conflict": true,
+          "candidates": [
+            "成"
+          ],
+          "confidence_hint": "low"
+        }
+      ]
+    },
+    "projection_split_feasibility": {
+      "evaluated_blocks": 15,
+      "mean_valley_vs_chars": 3.764,
+      "samples": [
+        {
+          "text": "現代週刊",
+          "n_chars": 4,
+          "axis": "y",
+          "valleys": 73,
+          "valley_vs_chars": 18.25
+        },
+        {
+          "text": "八年之痛苦矣然而民國之建設一日不完全則人民之痛苦一日不息而國",
+          "n_chars": 30,
+          "axis": "y",
+          "valleys": 112,
+          "valley_vs_chars": 3.733
+        },
+        {
+          "text": "世界那是今日的臺灣所很需要的",
+          "n_chars": 14,
+          "axis": "y",
+          "valleys": 30,
+          "valley_vs_chars": 2.143
+        },
+        {
+          "text": "于世界的思想知識充分的介紹到臺灣使臺胞能深切的認識中國認識",
+          "n_chars": 29,
+          "axis": "y",
+          "valleys": 83,
+          "valley_vs_chars": 2.862
+        },
+        {
+          "text": "於世界有深切的認識因此大大開放思想知識的門戶將關於中國關",
+          "n_chars": 28,
+          "axis": "y",
+          "valleys": 79,
+          "valley_vs_chars": 2.821
+        },
+        {
+          "text": "所以臺灣與中國與世界息息相關要建設新臺灣必須對於中國對",
+          "n_chars": 27,
+          "axis": "y",
+          "valleys": 94,
+          "valley_vs_chars": 3.481
+        },
+        {
+          "text": "復了臺灣是中華民國的一部分而中華民國是全世界盟國中的一分子",
+          "n_chars": 29,
+          "axis": "y",
+          "valleys": 94,
+          "valley_vs_chars": 3.241
+        },
+        {
+          "text": "濟社會學術思想的演進如何他們很少知道的機會現在臺灣是光",
+          "n_chars": 27,
+          "axis": "y",
+          "valleys": 71,
+          "valley_vs_chars": 2.63
+        }
+      ],
+      "note": "谷点数≈字符数间隙时，投影切分较可行；竖排歪斜/密字会失效"
+    }
+  },
+  "q3_failure_signals": {
+    "known_run": {
+      "task": "c0d91398e5574e58bec53a133c7e8a84",
+      "garbled_raw": {
+        "chars": 1107,
+        "han_ratio": 0.8528,
+        "latin_ratio": 0.0072,
+        "digit_ratio": 0.0027,
+        "weird_ratio": 0.037,
+        "noise_char_count": 1,
+        "avg_han_run": 6.09,
+        "isolated_han_count": 24,
+        "flags": []
+      },
+      "garbled_corrected": {
+        "chars": 1867,
+        "han_ratio": 0.8602,
+        "latin_ratio": 0.0043,
+        "digit_ratio": 0.0016,
+        "weird_ratio": 0.0214,
+        "noise_char_count": 1,
+        "avg_han_run": 7.333,
+        "isolated_han_count": 2,
+        "flags": []
+      },
+      "coverage": {
+        "empty_regions": 0,
+        "suspect_regions": 1,
+        "empty_sample": [],
+        "suspect_sample": [
+          {
+            "region_id": "r1",
+            "label": "masthead",
+            "confidence": 0.673200805981954,
+            "garbled_flags": [
+              "high-weird-ratio"
+            ],
+            "preview": "#州女現"
+          }
+        ]
+      },
+      "char_ratio": {
+        "raw_chars": 1107,
+        "corrected_chars": 1867,
+        "ratio": 1.687,
+        "inflation_suspect": true,
+        "deflation_suspect": false
+      },
+      "semantic_probes": {
+        "probe_hits": [
+          "ocr_already_今天",
+          "corrected_has_今天_without_ocr_今本",
+          "corrected_has_放開_without_ocr_開放",
+          "corrected_has_十幾年來_without_ocr_幾十年來"
+        ],
+        "triggered": true
+      },
+      "pseudo_fluency_raw": {
+        "pseudo_fluency": 0.691,
+        "modern_bonus_applied": 0.05,
+        "note": "通顺度会奖励『今天/放開』等现代通顺错字 → 对忠实誊录是反信号"
+      },
+      "pseudo_fluency_corrected": {
+        "pseudo_fluency": 0.8636,
+        "modern_bonus_applied": 0.15,
+        "note": "通顺度会奖励『今天/放開』等现代通顺错字 → 对忠实誊录是反信号"
+      }
+    },
+    "synthetic_cases": [
+      {
+        "name": "good",
+        "garbled": {
+          "chars": 37,
+          "han_ratio": 0.8919,
+          "latin_ratio": 0.0,
+          "digit_ratio": 0.0,
+          "weird_ratio": 0.0,
+          "noise_char_count": 0,
+          "avg_han_run": 8.25,
+          "isolated_han_count": 0,
+          "flags": []
+        },
+        "fluency": {
+          "pseudo_fluency": 0.7622,
+          "modern_bonus_applied": 0.0,
+          "note": "通顺度会奖励『今天/放開』等现代通顺错字 → 对忠实誊录是反信号"
+        },
+        "probes_vs_good": {
+          "probe_hits": [],
+          "triggered": false
+        }
+      },
+      {
+        "name": "bad_ocr",
+        "garbled": {
+          "chars": 18,
+          "han_ratio": 0.8333,
+          "latin_ratio": 0.0,
+          "digit_ratio": 0.0,
+          "weird_ratio": 0.1111,
+          "noise_char_count": 2,
+          "avg_han_run": 1.5,
+          "isolated_han_count": 6,
+          "flags": [
+            "high-weird-ratio",
+            "noise-markers"
+          ]
+        },
+        "fluency": {
+          "pseudo_fluency": 0.426,
+          "modern_bonus_applied": 0.05,
+          "note": "通顺度会奖励『今天/放開』等现代通顺错字 → 对忠实誊录是反信号"
+        },
+        "probes_vs_good": {
+          "probe_hits": [],
+          "triggered": false
+        }
+      },
+      {
+        "name": "fluent_wrong",
+        "garbled": {
+          "chars": 39,
+          "han_ratio": 0.8974,
+          "latin_ratio": 0.0,
+          "digit_ratio": 0.0,
+          "weird_ratio": 0.0,
+          "noise_char_count": 0,
+          "avg_han_run": 8.75,
+          "isolated_han_count": 0,
+          "flags": []
+        },
+        "fluency": {
+          "pseudo_fluency": 0.8641,
+          "modern_bonus_applied": 0.1,
+          "note": "通顺度会奖励『今天/放開』等现代通顺错字 → 对忠实誊录是反信号"
+        },
+        "probes_vs_good": {
+          "probe_hits": [
+            "今本→今天",
+            "開放→放開"
+          ],
+          "triggered": true
+        }
+      }
+    ],
+    "verdict": {
+      "deterministic_preferred": true,
+      "reasons": [
+        "覆盖空区 / 乱码碎片 / 字符比 对大段失败敏感且零 API 成本",
+        "硬探针能抓住『今本→今天』『開放→放開』，通顺度反而给错字加分",
+        "LLM 通顺度适合辅助排序，不能作触发主信号（违宪：语义优先于字形）"
+      ],
+      "recommended_triggers": {
+        "A_large_span_failure": [
+          "region empty / ocr_failed（有墨无字）",
+          "han_ratio < 0.55 或 avg_han_run < 2.5（块级）",
+          "weird/noise markers",
+          "整页字符比仅在覆盖完整时启用"
+        ],
+        "B_char_suspect": [
+          "块置信 < 0.72",
+          "多引擎逐字冲突",
+          "形近表命中",
+          "非：LLM 通顺度"
+        ]
+      },
+      "high_conf_wrong_char": {
+        "example": "今天",
+        "line_score": 0.937,
+        "implication": "B 触发不能只靠低置信；必须含形近表扫描 + 多引擎冲突"
+      }
+    }
+  },
+  "q3_this_run": {
+    "paddle_garbled": {
+      "chars": 659,
+      "han_ratio": 0.9575,
+      "latin_ratio": 0.003,
+      "digit_ratio": 0.0106,
+      "weird_ratio": 0.0,
+      "noise_char_count": 0,
+      "avg_han_run": 10.879,
+      "isolated_han_count": 4,
+      "flags": []
+    },
+    "rapid_garbled": {
+      "chars": 597,
+      "han_ratio": 0.8543,
+      "latin_ratio": 0.0,
+      "digit_ratio": 0.0117,
+      "weird_ratio": 0.0201,
+      "noise_char_count": 0,
+      "avg_han_run": 4.811,
+      "isolated_han_count": 24,
+      "flags": []
+    },
+    "paddle_vs_rapid_probes": {
+      "paddle": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 1
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 1,
+          "wrong_count": 0
+        }
+      ],
+      "rapid": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 0,
+          "wrong_count": 0
+        }
+      ]
+    }
+  },
+  "finished_at": "2026-11-26 11:46:34",
+  "ok": true,
+  "q1_paddle_word_box": {
+    "return_word_box_enabled": true,
+    "line_count": 57,
+    "char_box_len_mismatches": 0,
+    "char_box_area_stats": {
+      "n": 648.0,
+      "mean": 2250.4,
+      "median": 1760.0,
+      "p10": 609.0,
+      "p90": 1932.0
+    },
+    "adjacent_overlap_gt50_ratio": 0.0034,
+    "adjacent_pairs_checked": 591,
+    "samples": [
+      {
+        "i": 0,
+        "rec_text": "現代週刊",
+        "rec_score": 0.8367,
+        "joined_words": "現代週刊",
+        "n_chars": 4,
+        "n_boxes": 4,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            777,
+            89,
+            1138,
+            389
+          ],
+          [
+            777,
+            389,
+            1138,
+            690
+          ],
+          [
+            777,
+            690,
+            1138,
+            990
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 1,
+        "rec_text": "八年之痛苦矣然而民國之建設一日不完全則人民之痛苦一日不息而國",
+        "rec_score": 0.9989,
+        "joined_words": "八年之痛苦矣然而民國之建設一日不完全則人民之痛苦一日不息而國",
+        "n_chars": 30,
+        "n_boxes": 30,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            23,
+            107,
+            66,
+            145
+          ],
+          [
+            23,
+            142,
+            66,
+            180
+          ],
+          [
+            23,
+            177,
+            66,
+            215
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 2,
+        "rec_text": "世界那是今日的臺灣所很需要的",
+        "rec_score": 0.9964,
+        "joined_words": "世界那是今日的臺灣所很需要的",
+        "n_chars": 14,
+        "n_boxes": 14,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            151,
+            105,
+            192,
+            145
+          ],
+          [
+            151,
+            146,
+            192,
+            185
+          ],
+          [
+            151,
+            213,
+            192,
+            252
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 3,
+        "rec_text": "于世界的思想知識充分的介紹到臺灣使臺胞能深切的認識中國認識",
+        "rec_score": 0.9994,
+        "joined_words": "于世界的思想知識充分的介紹到臺灣使臺胞能深切的認識中國認識",
+        "n_chars": 29,
+        "n_boxes": 29,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            193,
+            105,
+            237,
+            144
+          ],
+          [
+            193,
+            141,
+            237,
+            180
+          ],
+          [
+            193,
+            176,
+            237,
+            216
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 4,
+        "rec_text": "於世界有深切的認識因此大大開放思想知識的門戶將關於中國關",
+        "rec_score": 0.9984,
+        "joined_words": "於世界有深切的認識因此大大開放思想知識的門戶將關於中國關",
+        "n_chars": 28,
+        "n_boxes": 28,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            234,
+            108,
+            278,
+            149
+          ],
+          [
+            234,
+            144,
+            278,
+            185
+          ],
+          [
+            234,
+            181,
+            278,
+            222
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 5,
+        "rec_text": "所以臺灣與中國與世界息息相關要建設新臺灣必須對於中國對",
+        "rec_score": 0.999,
+        "joined_words": "所以臺灣與中國與世界息息相關要建設新臺灣必須對於中國對",
+        "n_chars": 27,
+        "n_boxes": 27,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            278,
+            103,
+            322,
+            146
+          ],
+          [
+            278,
+            139,
+            322,
+            182
+          ],
+          [
+            278,
+            175,
+            322,
+            218
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 6,
+        "rec_text": "復了臺灣是中華民國的一部分而中華民國是全世界盟國中的一分子",
+        "rec_score": 0.9989,
+        "joined_words": "復了臺灣是中華民國的一部分而中華民國是全世界盟國中的一分子",
+        "n_chars": 29,
+        "n_boxes": 29,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            321,
+            105,
+            365,
+            143
+          ],
+          [
+            321,
+            142,
+            365,
+            180
+          ],
+          [
+            321,
+            215,
+            365,
+            253
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 7,
+        "rec_text": "濟社會學術思想的演進如何他們很少知道的機會現在臺灣是光",
+        "rec_score": 0.9989,
+        "joined_words": "濟社會學術思想的演進如何他們很少知道的機會現在臺灣是光",
+        "n_chars": 27,
+        "n_boxes": 27,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            364,
+            102,
+            409,
+            145
+          ],
+          [
+            364,
+            177,
+            409,
+            220
+          ],
+          [
+            364,
+            215,
+            409,
+            258
+          ]
+        ],
+        "char_confidences_present": false
+      },
+      {
+        "i": 17,
+        "rec_text": "現代週刊社同人爲什麼要編印現代過刊呢？今天創刊號出版想對這",
+        "rec_score": 0.937,
+        "joined_words": "現代週刊社同人爲什麼要編印現代過刊呢？今天創刊號出版想對這",
+        "n_chars": 29,
+        "n_boxes": 29,
+        "text_eq_words": true,
+        "first3_boxes": [
+          [
+            746,
+            176,
+            792,
+            214
+          ],
+          [
+            746,
+            207,
+            792,
+            245
+          ],
+          [
+            746,
+            245,
+            792,
+            283
+          ]
+        ],
+        "char_confidences_present": false
+      }
+    ],
+    "今天_char_boxes": {
+      "line_i": 17,
+      "line_text": "現代週刊社同人爲什麼要編印現代過刊呢？今天創刊號出版想對這",
+      "line_score": 0.9370436072349548,
+      "chars": [
+        "今",
+        "天"
+      ],
+      "boxes": [
+        [
+          746,
+          859,
+          792,
+          897
+        ],
+        [
+          746,
+          890,
+          792,
+          928
+        ]
+      ],
+      "context": "現代過刊呢？今天創刊號出版想"
+    },
+    "per_char_confidence_field": "ABSENT — only line-level rec_scores",
+    "fields_when_enabled": [
+      "text_word",
+      "text_word_boxes"
+    ]
+  },
+  "q2_conclusion": {
+    "paddle_less_fragmented": true,
+    "paddle_stats": {
+      "block_count": 57,
+      "char_count": 659,
+      "avg_chars_per_block": 11.561,
+      "single_char_block_ratio": 0.088,
+      "le2_char_block_ratio": 0.211,
+      "median_chars_per_block": 7.0,
+      "mean_confidence": 0.8936,
+      "p10_confidence": 0.7166
+    },
+    "rapid_stats": {
+      "block_count": 79,
+      "char_count": 597,
+      "avg_chars_per_block": 7.557,
+      "single_char_block_ratio": 0.253,
+      "le2_char_block_ratio": 0.38,
+      "median_chars_per_block": 5.0,
+      "mean_confidence": 0.8671,
+      "p10_confidence": 0.71
+    },
+    "confusable": {
+      "paddle": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 1
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 1,
+          "wrong_count": 0
+        }
+      ],
+      "rapid": [
+        {
+          "pair": "今本/今天",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "開放/放開",
+          "correct_count": 1,
+          "wrong_count": 0
+        },
+        {
+          "pair": "組織/租酸",
+          "correct_count": 0,
+          "wrong_count": 0
+        },
+        {
+          "pair": "幾十年來/十幾年來",
+          "correct_count": 0,
+          "wrong_count": 0
+        }
+      ],
+      "note": "Paddle 仍把「今本」识成「今天」(行分 0.937)；两引擎均正确识出「開放」；「放開」来自 LLM 幻觉非 OCR"
+    },
+    "今天_line": {
+      "line_i": 17,
+      "line_text": "現代週刊社同人爲什麼要編印現代過刊呢？今天創刊號出版想對這",
+      "line_score": 0.9370436072349548,
+      "chars": [
+        "今",
+        "天"
+      ],
+      "boxes": [
+        [
+          746,
+          859,
+          792,
+          897
+        ],
+        [
+          746,
+          890,
+          792,
+          928
+        ]
+      ],
+      "context": "現代過刊呢？今天創刊號出版想"
+    },
+    "cross_engine_conflict_rate": 0.7605,
+    "verdict": "PaddleOCR v6 主力更完整、更少单字碎片；但不能依赖行置信度过滤形近错字"
+  },
+  "q3_conclusion": {
+    "deterministic_preferred": true,
+    "reasons": [
+      "覆盖空区 / 乱码碎片 / 字符比 对大段失败敏感且零 API 成本",
+      "硬探针能抓住『今本→今天』『開放→放開』，通顺度反而给错字加分",
+      "LLM 通顺度适合辅助排序，不能作触发主信号（违宪：语义优先于字形）"
+    ],
+    "recommended_triggers": {
+      "A_large_span_failure": [
+        "region empty / ocr_failed（有墨无字）",
+        "han_ratio < 0.55 或 avg_han_run < 2.5（块级）",
+        "weird/noise markers",
+        "整页字符比仅在覆盖完整时启用"
+      ],
+      "B_char_suspect": [
+        "块置信 < 0.72",
+        "多引擎逐字冲突",
+        "形近表命中",
+        "非：LLM 通顺度"
+      ]
+    },
+    "high_conf_wrong_char": {
+      "example": "今天",
+      "line_score": 0.937,
+      "implication": "B 触发不能只靠低置信；必须含形近表扫描 + 多引擎冲突"
+    }
+  }
+}
