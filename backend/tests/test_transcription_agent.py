@@ -322,6 +322,57 @@ class CollationReportWriteTests(unittest.TestCase):
         self.assertEqual("〔待辨〕", meta["date"])
         self.assertEqual("〔待辨〕", meta["edition"])
 
+    def test_extract_prefers_transcript_over_fragmented_raw(self):
+        """竖排报头 OCR 乱序时，应从誊录稿开头抽出刊名/日期。"""
+        from collation_report import extract_document_meta
+
+        regions = [
+            {
+                "region_id": "r0",
+                "order": 1,
+                "label": "masthead",
+                # RapidOCR 对大字竖排的碎片乱序，无法直接读出刊名/日期
+                "raw_text": "刊發上州現周",
+            },
+            {
+                "region_id": "r1",
+                "order": 2,
+                "label": "body",
+                "raw_text": "正文……",
+            },
+        ]
+        transcribed = (
+            "現代週刊\n創刊號\n發刊辭\n民國三十四年十二月十日發行\n"
+            "今本創刊號出版，幾十年來思想開放。"
+        )
+        meta = extract_document_meta(
+            regions, ai=None, transcribed_text=transcribed
+        )
+        self.assertEqual("現代週刊", meta["title"])
+        self.assertIn("民國三十四年", meta["date"])
+        self.assertIn("十二月十日", meta["date"])
+        self.assertEqual("transcript", meta.get("masthead_source"))
+
+    def test_extract_empty_transcript_stays_uncertain_on_fragmented_raw(self):
+        """空誊录稿 + 碎片 raw：不得编造，保持〔待辨〕。"""
+        from collation_report import extract_document_meta
+
+        meta = extract_document_meta(
+            [
+                {
+                    "region_id": "r0",
+                    "order": 1,
+                    "label": "masthead",
+                    "raw_text": "刊發上州現周",
+                }
+            ],
+            ai=None,
+            transcribed_text="",
+        )
+        self.assertEqual("〔待辨〕", meta["title"])
+        self.assertEqual("〔待辨〕", meta["date"])
+        self.assertEqual("〔待辨〕", meta["edition"])
+
     def test_agent_report_uses_masthead_meta(self):
         agent = TranscriptionAgent(ai=None, max_rounds=1)
         regions = [

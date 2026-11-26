@@ -37,15 +37,55 @@ def select_masthead_region(regions: Sequence[Dict]) -> Dict | None:
     return sorted(with_text, key=lambda r: int(r.get("order") or 10**9))[0]
 
 
+def _masthead_excerpt_from_transcript(
+    transcribed_text: str | None, *, max_lines: int = 5
+) -> str:
+    """从誊录稿开头截取报头候选：前若干非空行（通常含刊名/号次/日期）。"""
+    text = str(transcribed_text or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return "\n".join(lines[: max(1, int(max_lines))])
+
+
+def _fill_meta_from_source(source: str, *, ai=None) -> Dict:
+    """对一段报头文字跑 LLM（若可用）或启发式抽取。"""
+    source = str(source or "").strip()
+    if not source:
+        return {
+            "title": UNCERTAIN_MARK,
+            "date": UNCERTAIN_MARK,
+            "edition": UNCERTAIN_MARK,
+        }
+    extracted = None
+    if ai is not None and getattr(ai, "available", False):
+        try:
+            extracted = _extract_meta_via_llm(ai, source)
+        except Exception:
+            extracted = None
+    if not extracted:
+        extracted = _extract_meta_heuristic(source)
+    return {
+        "title": str((extracted or {}).get("title") or "").strip() or UNCERTAIN_MARK,
+        "date": str((extracted or {}).get("date") or "").strip() or UNCERTAIN_MARK,
+        "edition": str((extracted or {}).get("edition") or "").strip()
+        or UNCERTAIN_MARK,
+    }
+
+
 def extract_document_meta(
     regions: Sequence[Dict],
     *,
     ai=None,
     filename: str | None = None,
+    transcribed_text: str | None = None,
 ) -> Dict:
-    """从报头 region 抽取报刊名称 / 出版日期 / 版次。
+    """从报头抽取报刊名称 / 出版日期 / 版次。
 
-    抽取失败或不确定时各字段保持〔待辨〕，不得编造。
+    优先用誊录稿开头的报头段落（LLM 聚合后已理顺竖排乱序）；
+    碎片化 OCR raw 仅作回退/补缺。抽取失败或不确定时各字段保持〔待辨〕，不得编造。
     """
     meta = {
         "title": UNCERTAIN_MARK,
@@ -54,39 +94,46 @@ def extract_document_meta(
         "filename": filename,
     }
     region = select_masthead_region(regions)
-    if region is None:
-        return meta
-    raw = str(
-        region.get("raw_text") or region.get("final_region_text") or ""
-    ).strip()
-    if not raw:
+    raw = ""
+    if region is not None:
+        raw = str(
+            region.get("raw_text") or region.get("final_region_text") or ""
+        ).strip()
+        meta["masthead_region_id"] = region.get("region_id")
+        meta["masthead_raw"] = raw[:200]
+
+    transcript_excerpt = _masthead_excerpt_from_transcript(transcribed_text)
+    # 优先誊录稿报头；无则回退 raw
+    primary = transcript_excerpt or raw
+    if not primary:
         return meta
 
-    extracted = None
-    if ai is not None and getattr(ai, "available", False):
-        try:
-            extracted = _extract_meta_via_llm(ai, raw)
-        except Exception:
-            extracted = None
-    if not extracted:
-        extracted = _extract_meta_heuristic(raw)
+    filled = _fill_meta_from_source(primary, ai=ai)
+    # 誊录稿未抽全时，用 raw 补缺（仍禁止编造：抽不出则保持待辨）
+    if transcript_excerpt and raw and any(
+        filled.get(k) in ("", UNCERTAIN_MARK) for k in ("title", "date", "edition")
+    ):
+        fallback = _fill_meta_from_source(raw, ai=ai)
+        for key in ("title", "date", "edition"):
+            if filled.get(key) in ("", UNCERTAIN_MARK):
+                alt = fallback.get(key)
+                if alt and alt != UNCERTAIN_MARK:
+                    filled[key] = alt
 
-    title = str((extracted or {}).get("title") or "").strip()
-    date = str((extracted or {}).get("date") or "").strip()
-    edition = str((extracted or {}).get("edition") or "").strip()
-    if title and title != UNCERTAIN_MARK:
-        meta["title"] = title
-    if date and date != UNCERTAIN_MARK:
-        meta["date"] = date
-    if edition and edition != UNCERTAIN_MARK:
-        meta["edition"] = edition
-    meta["masthead_region_id"] = region.get("region_id")
-    meta["masthead_raw"] = raw[:200]
+    for key in ("title", "date", "edition"):
+        value = str(filled.get(key) or "").strip()
+        if value and value != UNCERTAIN_MARK:
+            meta[key] = value
+    if transcript_excerpt:
+        meta["masthead_source"] = "transcript"
+        meta["masthead_transcript"] = transcript_excerpt[:200]
+    elif raw:
+        meta["masthead_source"] = "raw"
     return meta
 
 
 def _extract_meta_via_llm(ai, raw_text: str) -> Dict:
-    prompt = f"""你是民国报刊档案著录员。根据报头 OCR 原文抽取基本信息。
+    prompt = f"""你是民国报刊档案著录员。根据报头原文抽取基本信息。
 
 硬性规则：
 1. 只使用原文中明确出现的文字，禁止编造、补全、现代化。

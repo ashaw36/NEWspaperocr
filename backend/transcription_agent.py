@@ -94,7 +94,10 @@ class TranscriptionAgent:
         if task:
             filename = task.get("filename") or task.get("name")
         document_meta = extract_document_meta(
-            current, ai=self.ai, filename=filename
+            current,
+            ai=self.ai,
+            filename=filename,
+            transcribed_text=best.get("corrected_text"),
         )
         report = build_collation_report(
             task=task,
