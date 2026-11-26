@@ -26,6 +26,11 @@ DEFAULT_MIN_CONFIDENCE = 0.75
 # 块级置信度低于此阈值时，对形近字做单字仲裁（形近命中本身已强制，此值作辅信号）。
 DEFAULT_BLOCK_SCORE_THRESHOLD = 0.72
 
+# 单字裁切供数：VLM 辨识所需最小边长（原 64 过小）。
+DEFAULT_GLYPH_MIN_SIDE = 224
+# 竖长 crop 高宽比超过此值 → 视为未摆正竖排，旋转 90°CW。
+PORTRAIT_UPRIGHT_RATIO = 1.2
+
 # 兼容旧 import：``from glyph_arbiter import CONFUSABLE_GLYPHS``
 __all__ = [
     "CONFUSABLE_GLYPHS",
@@ -34,6 +39,8 @@ __all__ = [
     "approximate_char_boxes",
     "crop_by_bbox",
     "majority_vote",
+    "prepare_glyph_crop",
+    "prepare_digram_crop",
 ]
 
 
@@ -214,7 +221,23 @@ class GlyphArbiter:
                     elif 0 <= idx < len(approx):
                         bbox = approx[idx].get("bbox")
                         bbox_source = "approximate"
-                crop = crop_by_bbox(full, bbox) if full is not None else None
+                crop = None
+                if full is not None:
+                    char_bboxes = list(suspect.get("char_bboxes") or [])
+                    if span > 1 and len(char_bboxes) >= span:
+                        crop = prepare_digram_crop(
+                            full,
+                            char_bboxes[:span],
+                            direction=direction,
+                            min_side=DEFAULT_GLYPH_MIN_SIDE,
+                        )
+                    if crop is None:
+                        crop = prepare_glyph_crop(
+                            full,
+                            bbox,
+                            direction=direction,
+                            min_side=DEFAULT_GLYPH_MIN_SIDE,
+                        )
                 if crop is None or crop.size == 0:
                     decision = {
                         "glyph": UNCERTAIN_MARK,
@@ -224,7 +247,6 @@ class GlyphArbiter:
                         "reason": "单字裁切失败",
                     }
                 else:
-                    crop = _upscale_min_side(crop, min_side=64)
                     decision = self.arbitrate(
                         crop,
                         candidates,
@@ -350,10 +372,26 @@ class GlyphArbiter:
                 "vlm_calls": 0,
             }
 
+        # digram 供数：挂上逐字框，便于拼接裁切
+        enriched: List[Dict] = []
+        for suspect in suspects:
+            item = dict(suspect)
+            span = int(item.get("span") or 1)
+            idx = int(item.get("char_index") or 0)
+            if span > 1 and char_entries:
+                boxes = []
+                for offset in range(span):
+                    if 0 <= idx + offset < len(char_entries):
+                        entry = char_entries[idx + offset]
+                        boxes.append(entry.get("bbox") or entry.get("bbox_xyxy"))
+                if len(boxes) == span and all(b is not None for b in boxes):
+                    item["char_bboxes"] = boxes
+            enriched.append(item)
+
         result = self.arbitrate_suspects(
             image,
             compact,
-            suspects,
+            enriched,
             direction=direction,
             block_bbox=block.get("bbox"),
         )
@@ -393,7 +431,8 @@ class GlyphArbiter:
             return Path(image)
         if not isinstance(image, np.ndarray) or image.size == 0:
             raise ValueError("empty glyph crop")
-        handle = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        # PNG 避免 JPEG 块效应抹掉细笔画（本/天、刊/利 关键）
+        handle = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
         path = Path(handle.name)
         handle.close()
         bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -454,17 +493,28 @@ def approximate_char_boxes(
     return entries
 
 
-def crop_by_bbox(image: np.ndarray, bbox) -> np.ndarray | None:
-    """从整图按四点/xywh bbox 裁切，带少量 padding。"""
+def crop_by_bbox(
+    image: np.ndarray,
+    bbox,
+    *,
+    direction: str = "horizontal-ltr",
+    pad_ratio: float | None = None,
+) -> np.ndarray | None:
+    """从整图按四点/xywh bbox 裁切，动态 padding（方案第 5 节 10–15%+）。
+
+    pad 按短边比例各向同性，避免 columnwise 已旋转坐标系下「竖排非对称 pad」反号。
+    ``direction`` 保留兼容调用方；密字时靠比例本身限制邻字侵入。
+    """
+    del direction  # 各向同性 pad，不按 reading direction 偏置
     if image is None or image.size == 0:
         return None
     box = _normalize_bbox(bbox)
     if box is None:
         return None
     x0, y0, x1, y1 = box
+    bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    pad_x, pad_y = _dynamic_pad_xy(bw, bh, pad_ratio=pad_ratio)
     h, w = image.shape[:2]
-    pad_x = max(1, int((x1 - x0) * 0.12))
-    pad_y = max(1, int((y1 - y0) * 0.12))
     left = max(0, int(np.floor(x0)) - pad_x)
     top = max(0, int(np.floor(y0)) - pad_y)
     right = min(w, int(np.ceil(x1)) + pad_x)
@@ -472,6 +522,144 @@ def crop_by_bbox(image: np.ndarray, bbox) -> np.ndarray | None:
     if right <= left or bottom <= top:
         return None
     return image[top:bottom, left:right].copy()
+
+
+def prepare_glyph_crop(
+    image: np.ndarray,
+    bbox,
+    *,
+    direction: str = "horizontal-ltr",
+    min_side: int = DEFAULT_GLYPH_MIN_SIDE,
+) -> np.ndarray | None:
+    """VLM 供数裁切：动态 pad → 竖排摆正 → 轻增强 → 留白 → 放大。
+
+    columnwise 路径若已对整区 ``prepare_crop_for_ocr`` 旋转，单字框近似方形，
+    摆正启发式不会二次旋转；整页未旋转竖排则为 portrait，会 90°CW 摆正。
+    """
+    crop = crop_by_bbox(image, bbox, direction=direction)
+    if crop is None or crop.size == 0:
+        return None
+    # 先在 pad 后小图上放大一截，再摆正/增强，避免对 40px 原图直接重处理
+    crop = _pre_upscale_for_process(crop, target_min=96)
+    crop = _maybe_upright_glyph(crop)
+    crop = _enhance_glyph(crop)
+    crop = _add_reading_margin(crop, margin_ratio=0.1)
+    return _upscale_min_side(crop, min_side=min_side)
+
+
+def prepare_digram_crop(
+    image: np.ndarray,
+    char_bboxes: Sequence,
+    *,
+    direction: str = "horizontal-ltr",
+    min_side: int = DEFAULT_GLYPH_MIN_SIDE,
+) -> np.ndarray | None:
+    """digram：逐字裁切摆正后横向拼接，避免竖叠小图让 VLM 难读。"""
+    parts: List[np.ndarray] = []
+    for bbox in char_bboxes:
+        part = prepare_glyph_crop(
+            image, bbox, direction=direction, min_side=max(128, min_side // 2)
+        )
+        if part is None or part.size == 0:
+            return None
+        parts.append(part)
+    if len(parts) < 2:
+        return None
+    height = max(p.shape[0] for p in parts)
+    normalized: List[np.ndarray] = []
+    for part in parts:
+        if part.shape[0] != height:
+            scale = height / float(part.shape[0])
+            part = cv2.resize(
+                part,
+                (max(1, int(round(part.shape[1] * scale))), height),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        normalized.append(part)
+    gap = max(8, height // 16)
+    spacer = np.full((height, gap, 3), 245, dtype=np.uint8)
+    stacked = normalized[0]
+    for part in normalized[1:]:
+        stacked = np.hstack([stacked, spacer, part])
+    return _upscale_min_side(stacked, min_side=min_side)
+
+
+def _dynamic_pad_xy(
+    bw: float,
+    bh: float,
+    *,
+    pad_ratio: float | None = None,
+) -> tuple[int, int]:
+    short = min(bw, bh)
+    if pad_ratio is None:
+        if short < 32:
+            base = 0.22
+        elif short < 48:
+            base = 0.18
+        elif short < 80:
+            base = 0.15
+        else:
+            base = 0.12
+    else:
+        base = float(pad_ratio)
+    # 略加大短边方向 pad，减少切笔；长边稍收，减轻邻字
+    pad_short = max(2, int(round(short * base)))
+    if bw <= bh:
+        pad_x = pad_short
+        pad_y = max(2, int(round(bh * base * 0.9)))
+    else:
+        pad_y = pad_short
+        pad_x = max(2, int(round(bw * base * 0.9)))
+    return pad_x, pad_y
+
+
+def _maybe_upright_glyph(crop: np.ndarray) -> np.ndarray:
+    """竖长 crop 摆正为横读朝向，便于 VLM 看笔画。
+
+    已旋转的 columnwise 供图上单字接近方形/扁宽，不会触发。
+    """
+    h, w = crop.shape[:2]
+    if h <= 0 or w <= 0:
+        return crop
+    if h > w * PORTRAIT_UPRIGHT_RATIO:
+        return cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+    return crop
+
+
+def _pre_upscale_for_process(image: np.ndarray, target_min: int = 96) -> np.ndarray:
+    h, w = image.shape[:2]
+    side = min(h, w)
+    if side <= 0 or side >= target_min:
+        return image
+    scale = target_min / float(side)
+    scale = min(scale, 4.0)
+    return cv2.resize(
+        image,
+        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+        interpolation=cv2.INTER_LANCZOS4,
+    )
+
+
+def _add_reading_margin(image: np.ndarray, margin_ratio: float = 0.1) -> np.ndarray:
+    """白边留白，减轻「贴边切笔」错觉，也避免邻墨贴边干扰。"""
+    h, w = image.shape[:2]
+    mx = max(4, int(round(w * margin_ratio)))
+    my = max(4, int(round(h * margin_ratio)))
+    return cv2.copyMakeBorder(
+        image, my, my, mx, mx, cv2.BORDER_CONSTANT, value=(245, 245, 245)
+    )
+
+
+def _enhance_glyph(image: np.ndarray) -> np.ndarray:
+    """轻量对比度增强；不做强去噪/二值化，避免伪笔画（刊→利）。"""
+    gray = (
+        cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
+    )
+    enhanced = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(gray)
+    # 轻微反锐化，帮助本/天横笔分离；系数保守
+    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.0)
+    sharp = cv2.addWeighted(enhanced, 1.25, blur, -0.25, 0)
+    return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
 
 
 def _normalize_bbox(bbox) -> tuple[float, float, float, float] | None:
@@ -523,16 +711,18 @@ def _union_bboxes(bboxes) -> list | None:
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 
 
-def _upscale_min_side(image: np.ndarray, min_side: int = 64) -> np.ndarray:
+def _upscale_min_side(image: np.ndarray, min_side: int = DEFAULT_GLYPH_MIN_SIDE) -> np.ndarray:
     h, w = image.shape[:2]
     side = min(h, w)
     if side >= min_side or side <= 0:
         return image
-    scale = min_side / side
+    scale = min_side / float(side)
+    # 大倍率优先 LANCZOS4，细笔画比 CUBIC 更稳
+    interp = cv2.INTER_LANCZOS4 if scale >= 2.0 else cv2.INTER_CUBIC
     return cv2.resize(
         image,
-        (max(1, int(w * scale)), max(1, int(h * scale))),
-        interpolation=cv2.INTER_CUBIC,
+        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+        interpolation=interp,
     )
 
 

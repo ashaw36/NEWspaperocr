@@ -670,9 +670,11 @@ Document:
 
             with Image.open(path) as image:
                 image = image.convert("RGB")
-                # Avoid shrinking small text crops; enlarge to a useful reading
-                # size when the source crop is low-resolution.
-                scale = min(2.0, max_dimension / max(image.size))
+                max_side = max(image.size)
+                # 单字/ digram 小图：允许更大放大倍率，并用 PNG 保笔画边缘
+                is_glyph_crop = max_side < 800
+                scale_cap = 4.0 if is_glyph_crop else 2.0
+                scale = min(scale_cap, max_dimension / max(1, max_side))
                 if abs(scale - 1.0) > 0.03:
                     image = image.resize(
                         (
@@ -682,6 +684,11 @@ Document:
                         Image.LANCZOS,
                     )
                 buffer = io.BytesIO()
+                if is_glyph_crop:
+                    image.save(buffer, format="PNG", optimize=True)
+                    return "image/png", base64.b64encode(buffer.getvalue()).decode(
+                        "ascii"
+                    )
                 image.save(buffer, format="JPEG", quality=82, optimize=True)
                 return "image/jpeg", base64.b64encode(buffer.getvalue()).decode("ascii")
         except Exception:
