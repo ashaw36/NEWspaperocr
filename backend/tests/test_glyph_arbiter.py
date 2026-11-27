@@ -41,6 +41,75 @@ class GlyphArbiterTests(unittest.TestCase):
         self.assertEqual("single-candidate", result["source"])
         ai._vision_json.assert_not_called()
 
+    def test_single_candidate_consensus_engines_passthrough(self):
+        """两引擎非空且一致 → 单候选可 conf=1.0。"""
+        ai = Mock()
+        ai.supports_vision = True
+        arbiter = GlyphArbiter(ai)
+        result = arbiter.arbitrate(
+            "crop.jpg",
+            ["務"],
+            engines={"paddleocr": "務", "rapidocr": "務"},
+        )
+        self.assertEqual("務", result["glyph"])
+        self.assertEqual(1.0, result["confidence"])
+        self.assertEqual("single-candidate", result["source"])
+        ai._vision_json.assert_not_called()
+
+    def test_single_candidate_empty_engine_no_blind_pass(self):
+        """空引擎 + 单候选：不得 conf=1.0 盲过；无视觉 →〔待辨〕。"""
+        ai = Mock()
+        ai.supports_vision = False
+        arbiter = GlyphArbiter(ai)
+        result = arbiter.arbitrate(
+            "crop.jpg",
+            ["務"],
+            engines={"paddleocr": "務", "rapidocr": ""},
+        )
+        self.assertEqual(UNCERTAIN_MARK, result["glyph"])
+        self.assertLess(result["confidence"], 1.0)
+        self.assertEqual("single-candidate-empty-engine", result["source"])
+
+    def test_single_candidate_empty_engine_falls_to_vlm(self):
+        """空引擎 + 单候选 + 有视觉：走 VLM，不直通 conf=1.0。"""
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={
+                "glyph": UNCERTAIN_MARK,
+                "confidence": 0.2,
+                "reason": "看不清",
+            }
+        )
+        arbiter = GlyphArbiter(ai, min_confidence=0.75)
+        result = arbiter.arbitrate(
+            "crop.jpg",
+            ["務"],
+            engines={"paddleocr": "務", "rapidocr": ""},
+        )
+        self.assertEqual(UNCERTAIN_MARK, result["glyph"])
+        self.assertNotEqual("single-candidate", result["source"])
+        ai._vision_json.assert_called_once()
+
+    def test_resolve_conflicts_passes_engines(self):
+        ai = Mock()
+        ai.supports_vision = False
+        arbiter = GlyphArbiter(ai)
+        resolved = arbiter.resolve_conflicts(
+            "crop.jpg",
+            [
+                {
+                    "index": 0,
+                    "candidates": ["務"],
+                    "engines": {"paddleocr": "務", "rapidocr": ""},
+                }
+            ],
+        )
+        self.assertEqual(1, len(resolved))
+        arb = resolved[0]["arbitration"]
+        self.assertEqual(UNCERTAIN_MARK, arb["glyph"])
+        self.assertNotEqual(1.0, arb.get("confidence"))
+
     def test_vision_unavailable_returns_uncertain(self):
         ai = Mock()
         ai.supports_vision = False

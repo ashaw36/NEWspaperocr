@@ -233,8 +233,12 @@ class TranscriptionAgent:
                 compact = list(_compact(text))
                 for conflict in conflicts:
                     candidates = list(conflict.get("candidates") or [])
+                    engines = conflict.get("engines")
+                    engines_dict = engines if isinstance(engines, dict) else None
                     if self.arbiter and crop is not None and self.arbiter.available:
-                        decision = self.arbiter.arbitrate(crop, candidates)
+                        decision = self.arbiter.arbitrate(
+                            crop, candidates, engines=engines_dict
+                        )
                     else:
                         decision = majority_vote(candidates)
                         if (

@@ -25,11 +25,11 @@ from failure_gate import CONFUSABLE_GLYPHS, DIGRAM_PROBES, collect_char_suspects
 DEFAULT_MIN_CONFIDENCE = 0.75
 # 块级置信度低于此阈值时，对形近字做单字仲裁（形近命中本身已强制，此值作辅信号）。
 DEFAULT_BLOCK_SCORE_THRESHOLD = 0.72
-
 # 单字裁切供数：VLM 辨识所需最小边长（原 64 过小）。
 DEFAULT_GLYPH_MIN_SIDE = 224
 # 竖长 crop 高宽比超过此值 → 视为未摆正竖排，旋转 90°CW。
 PORTRAIT_UPRIGHT_RATIO = 1.2
+
 
 # 兼容旧 import：``from glyph_arbiter import CONFUSABLE_GLYPHS``
 __all__ = [
@@ -67,8 +67,12 @@ class GlyphArbiter:
         candidates: Sequence[str],
         *,
         expected_span: str | None = None,
+        engines: Dict | None = None,
     ) -> Dict:
         """对一小块字形图做仲裁。
+
+        ``engines``：冲突条目里的各引擎单字输出。若存在空串（某引擎未识别），
+        单候选不得 conf=1.0 盲过；仅两引擎非空且一致时才可单候选直通。
 
         Returns:
             glyph, confidence, source, candidates, reason
@@ -94,13 +98,25 @@ class GlyphArbiter:
             }
 
         if len(cleaned) == 1:
-            return {
-                "glyph": cleaned[0],
-                "confidence": 1.0,
-                "source": "single-candidate",
-                "candidates": cleaned,
-                "reason": "仅一个候选，无需视觉仲裁",
-            }
+            if _engines_allow_single_candidate_passthrough(engines, cleaned[0]):
+                return {
+                    "glyph": cleaned[0],
+                    "confidence": 1.0,
+                    "source": "single-candidate",
+                    "candidates": cleaned,
+                    "reason": "仅一个候选，无需视觉仲裁",
+                }
+            # 空引擎/非共识单候选：有视觉则继续校验；无视觉则〔待辨〕
+            if not self.available:
+                return {
+                    "glyph": UNCERTAIN_MARK,
+                    "confidence": 0.0,
+                    "source": "single-candidate-empty-engine",
+                    "candidates": cleaned,
+                    "reason": "单候选来自引擎空输出，拒绝盲过",
+                    "engines": engines,
+                }
+            # fall through to VLM with the sole candidate
 
         if not self.available:
             # 无视觉时：不猜，标待辨（调用方可再走多数投票兜底）
@@ -130,6 +146,7 @@ class GlyphArbiter:
             confidence = min(1.0, max(0.0, float(result.get("confidence", 0.0))))
         except (TypeError, ValueError):
             confidence = 0.0
+        reason = str(result.get("reason") or "").strip()
 
         if glyph not in cleaned and glyph != UNCERTAIN_MARK:
             # 模型输出了候选外的字 → 视为不可靠
@@ -144,7 +161,7 @@ class GlyphArbiter:
             "confidence": confidence,
             "source": "vlm-candidates",
             "candidates": cleaned,
-            "reason": str(result.get("reason") or "").strip(),
+            "reason": reason,
             "raw": {
                 "ai_backend": result.get("ai_backend"),
                 "ai_model": result.get("ai_model"),
@@ -160,7 +177,12 @@ class GlyphArbiter:
         resolved = []
         for conflict in conflicts:
             candidates = list(conflict.get("candidates") or [])
-            decision = self.arbitrate(image, candidates)
+            engines = conflict.get("engines")
+            decision = self.arbitrate(
+                image,
+                candidates,
+                engines=engines if isinstance(engines, dict) else None,
+            )
             resolved.append({**conflict, "arbitration": decision})
         return resolved
 
@@ -724,6 +746,23 @@ def _upscale_min_side(image: np.ndarray, min_side: int = DEFAULT_GLYPH_MIN_SIDE)
         (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
         interpolation=interp,
     )
+
+
+def _engines_allow_single_candidate_passthrough(
+    engines: Dict | None, candidate: str
+) -> bool:
+    """单候选 conf=1.0 盲过仅当：无 engines 信息（非冲突路径），或两引擎非空且一致。"""
+    if engines is None:
+        return True
+    if not isinstance(engines, dict) or not engines:
+        return True
+    values = [str(v or "") for v in engines.values()]
+    if any(v == "" for v in values):
+        return False
+    if len(values) < 2:
+        # 仅一侧有字、结构不完整 → 不盲过
+        return False
+    return len(set(values)) == 1 and values[0] == str(candidate or "")
 
 
 def majority_vote(candidates: Sequence[str]) -> Dict:

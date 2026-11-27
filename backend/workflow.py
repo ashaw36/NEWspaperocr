@@ -1112,18 +1112,35 @@ class DocumentWorkflow:
         for conflict in conflicts:
             idx = int(conflict.get("index") or 0)
             candidates = list(conflict.get("candidates") or [])
+            engines = conflict.get("engines")
+            engines_dict = engines if isinstance(engines, dict) else None
             if arbiter.available:
-                decision = arbiter.arbitrate(crop_image, candidates)
+                decision = arbiter.arbitrate(
+                    crop_image, candidates, engines=engines_dict
+                )
             else:
-                decision = majority_vote(candidates)
-                if decision.get("glyph") == UNCERTAIN_MARK and candidates:
-                    # 最终兜底：保守纠错表对双字词的命中由 correction 层处理；
-                    # 单字冲突无依据时标待辨。
+                # 无视觉：空引擎单候选不得多数投票盲过
+                if engines_dict is not None and any(
+                    str(v or "") == "" for v in engines_dict.values()
+                ):
                     decision = {
-                        **decision,
                         "glyph": UNCERTAIN_MARK,
-                        "source": "conflict-uncertain",
+                        "confidence": 0.0,
+                        "source": "single-candidate-empty-engine",
+                        "candidates": candidates,
+                        "reason": "单候选来自引擎空输出，拒绝盲过",
+                        "engines": engines_dict,
                     }
+                else:
+                    decision = majority_vote(candidates)
+                    if decision.get("glyph") == UNCERTAIN_MARK and candidates:
+                        # 最终兜底：保守纠错表对双字词的命中由 correction 层处理；
+                        # 单字冲突无依据时标待辨。
+                        decision = {
+                            **decision,
+                            "glyph": UNCERTAIN_MARK,
+                            "source": "conflict-uncertain",
+                        }
             decisions.append({**conflict, "arbitration": decision})
             glyph = str(decision.get("glyph") or UNCERTAIN_MARK)
             if 0 <= idx < len(chars):
