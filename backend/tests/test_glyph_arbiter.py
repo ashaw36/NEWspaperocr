@@ -138,11 +138,27 @@ class GlyphArbiterTests(unittest.TestCase):
         ai = Mock()
         ai.supports_vision = True
         ai._vision_json = Mock(
-            return_value={"glyph": "組織", "confidence": 0.4, "reason": "模糊"}
+            return_value={"glyph": "組織", "confidence": 0.4, "reason": "笔画不完整"}
         )
         arbiter = GlyphArbiter(ai, min_confidence=0.75)
         result = arbiter.arbitrate("crop.jpg", ["組織", "租酸"])
         self.assertEqual(UNCERTAIN_MARK, result["glyph"])
+
+    def test_negation_reason_forces_uncertain_despite_high_confidence(self):
+        """VLM reason 含否定词时，即使 confidence=1.0 也强制〔待辨〕。"""
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={
+                "glyph": "組織",
+                "confidence": 1.0,
+                "reason": "裁切过小且模糊，无法确认笔画",
+            }
+        )
+        arbiter = GlyphArbiter(ai, min_confidence=0.75)
+        result = arbiter.arbitrate("crop.jpg", ["組織", "租酸"])
+        self.assertEqual(UNCERTAIN_MARK, result["glyph"])
+        self.assertIn("否定信号", result.get("reason") or "")
 
     def test_out_of_candidate_rejected(self):
         ai = Mock()

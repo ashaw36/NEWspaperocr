@@ -30,6 +30,21 @@ DEFAULT_GLYPH_MIN_SIDE = 224
 # 竖长 crop 高宽比超过此值 → 视为未摆正竖排，旋转 90°CW。
 PORTRAIT_UPRIGHT_RATIO = 1.2
 
+# VLM reason 含这些否定/不可辨信号时，即使 conf 很高也强制〔待辨〕。
+VLM_NEGATION_HINTS = (
+    "无法",
+    "不能",
+    "不清",
+    "模糊",
+    "难以",
+    "不确定",
+    "残缺",
+    "倒置",
+    "旋转",
+    "过小",
+    "无法确认",
+)
+
 
 # 兼容旧 import：``from glyph_arbiter import CONFUSABLE_GLYPHS``
 __all__ = [
@@ -152,6 +167,12 @@ class GlyphArbiter:
             # 模型输出了候选外的字 → 视为不可靠
             glyph = UNCERTAIN_MARK
             confidence = min(confidence, 0.3)
+
+        # 否定措辞 = 虚假确定性；强制〔待辨〕（宪法第4条）
+        if glyph != UNCERTAIN_MARK and _reason_has_negation(reason):
+            glyph = UNCERTAIN_MARK
+            confidence = 0.0
+            reason = f"否定信号强制待辨：{reason}" if reason else "否定信号强制待辨"
 
         if confidence < self.min_confidence:
             glyph = UNCERTAIN_MARK
@@ -763,6 +784,13 @@ def _engines_allow_single_candidate_passthrough(
         # 仅一侧有字、结构不完整 → 不盲过
         return False
     return len(set(values)) == 1 and values[0] == str(candidate or "")
+
+
+def _reason_has_negation(reason: str) -> bool:
+    text = str(reason or "")
+    if not text:
+        return False
+    return any(hint in text for hint in VLM_NEGATION_HINTS)
 
 
 def majority_vote(candidates: Sequence[str]) -> Dict:
