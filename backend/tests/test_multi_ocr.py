@@ -1,7 +1,39 @@
 import unittest
 from unittest.mock import Mock
 
-from ocr_engine import OCREngine, align_ocr_chars
+from ai_service import UNCERTAIN_MARK
+from ocr_engine import OCREngine, align_ocr_chars, simplify_to_traditional
+
+
+class SimplifyToTraditionalTests(unittest.TestCase):
+    def test_common_simplified_to_traditional(self):
+        self.assertEqual("務國現時報場問題創會", simplify_to_traditional("务国现时报场问题创会"))
+        self.assertEqual("現代週刊", simplify_to_traditional("现代週刊"))
+
+    def test_preserves_uncertain_mark_and_punctuation(self):
+        text = f"報{UNCERTAIN_MARK}紙，1945。"
+        self.assertEqual(text, simplify_to_traditional(text))
+
+    def test_traditional_unchanged(self):
+        self.assertEqual("組織活動", simplify_to_traditional("組織活動"))
+
+    def test_s2t_blocks_converts_text_and_chars(self):
+        from ocr_engine import _s2t_blocks
+
+        blocks = _s2t_blocks(
+            [
+                {
+                    "text": "时报",
+                    "chars": [
+                        {"char": "时", "index": 0},
+                        {"char": "报", "index": 1},
+                    ],
+                }
+            ]
+        )
+        self.assertEqual("時報", blocks[0]["text"])
+        self.assertEqual("時", blocks[0]["chars"][0]["char"])
+        self.assertEqual("報", blocks[0]["chars"][1]["char"])
 
 
 class AlignOcrCharsTests(unittest.TestCase):

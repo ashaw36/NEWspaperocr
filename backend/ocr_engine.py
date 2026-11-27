@@ -13,6 +13,226 @@ from typing import Dict, List
 import cv2
 import numpy as np
 
+# 简→繁：优先 OpenCC(s2t)；装不上则用高频误识简体字对照表。
+# 不做繁→简；不改标点、数字、〔待辨〕标记。仅列简繁异形字。
+_S2T_FALLBACK: Dict[str, str] = {
+    "务": "務",
+    "国": "國",
+    "现": "現",
+    "时": "時",
+    "报": "報",
+    "场": "場",
+    "问": "問",
+    "题": "題",
+    "创": "創",
+    "会": "會",
+    "湾": "灣",
+    "华": "華",
+    "动": "動",
+    "韩": "韓",
+    "范": "範",
+    "发": "發",
+    "学": "學",
+    "业": "業",
+    "经": "經",
+    "济": "濟",
+    "与": "與",
+    "对": "對",
+    "这": "這",
+    "个": "個",
+    "为": "為",
+    "从": "從",
+    "还": "還",
+    "过": "過",
+    "来": "來",
+    "说": "說",
+    "开": "開",
+    "关": "關",
+    "门": "門",
+    "东": "東",
+    "万": "萬",
+    "两": "兩",
+    "无": "無",
+    "书": "書",
+    "长": "長",
+    "电": "電",
+    "车": "車",
+    "军": "軍",
+    "战": "戰",
+    "历": "歷",
+    "党": "黨",
+    "团": "團",
+    "员": "員",
+    "区": "區",
+    "县": "縣",
+    "产": "產",
+    "资": "資",
+    "总": "總",
+    "应": "應",
+    "当": "當",
+    "后": "後",
+    "进": "進",
+    "运": "運",
+    "种": "種",
+    "类": "類",
+    "号": "號",
+    "组": "組",
+    "织": "織",
+    "续": "續",
+    "齐": "齊",
+    "复": "復",
+    "杂": "雜",
+    "认": "認",
+    "识": "識",
+    "证": "證",
+    "议": "議",
+    "论": "論",
+    "语": "語",
+    "读": "讀",
+    "写": "寫",
+    "记": "記",
+    "译": "譯",
+    "传": "傳",
+    "闻": "聞",
+    "声": "聲",
+    "处": "處",
+    "备": "備",
+    "实": "實",
+    "验": "驗",
+    "势": "勢",
+    "态": "態",
+    "体": "體",
+    "质": "質",
+    "图": "圖",
+    "画": "畫",
+    "观": "觀",
+    "觉": "覺",
+    "点": "點",
+    "线": "線",
+    "头": "頭",
+    "须": "須",
+    "页": "頁",
+    "颜": "顏",
+    "显": "顯",
+    "隐": "隱",
+    "尽": "盡",
+    "虽": "雖",
+    "难": "難",
+    "离": "離",
+    "丽": "麗",
+    "风": "風",
+    "飞": "飛",
+    "马": "馬",
+    "鸟": "鳥",
+    "鱼": "魚",
+    "龙": "龍",
+    "龟": "龜",
+    "麦": "麥",
+    "黄": "黃",
+    "乐": "樂",
+    "药": "藥",
+    "医": "醫",
+    "疗": "療",
+    "术": "術",
+    "专": "專",
+    "兰": "蘭",
+    "艺": "藝",
+    "广": "廣",
+    "庆": "慶",
+    "礼": "禮",
+    "仪": "儀",
+    "节": "節",
+    "岁": "歲",
+    "余": "餘",
+    "优": "優",
+    "胜": "勝",
+    "负": "負",
+    "败": "敗",
+    "敌": "敵",
+    "击": "擊",
+    "杀": "殺",
+    "伤": "傷",
+    "灵": "靈",
+    "梦": "夢",
+    "忆": "憶",
+    "怀": "懷",
+    "忧": "憂",
+    "惧": "懼",
+    "恋": "戀",
+    "爱": "愛",
+    "恶": "惡",
+    "惊": "驚",
+    "惮": "憚",
+    "惭": "慚",
+    "愤": "憤",
+    "愿": "願",
+    "恳": "懇",
+}
+
+_opencc_s2t = None
+_opencc_s2t_failed = False
+
+
+def _get_opencc_s2t():
+    global _opencc_s2t, _opencc_s2t_failed
+    if _opencc_s2t_failed:
+        return None
+    if _opencc_s2t is not None:
+        return _opencc_s2t
+    try:
+        from opencc import OpenCC
+
+        _opencc_s2t = OpenCC("s2t")
+        return _opencc_s2t
+    except Exception:
+        _opencc_s2t_failed = True
+        return None
+
+
+def simplify_to_traditional(text: str) -> str:
+    """OCR 输出层简→繁。保护〔待辨〕等标记；标点数字原样。"""
+    if not text:
+        return text
+    # 保护〔待辨〕等全角括号标记，避免被拆字转换
+    protect = "〔待辨〕"
+    if protect in text:
+        parts = str(text).split(protect)
+        return protect.join(simplify_to_traditional(p) for p in parts)
+
+    converter = _get_opencc_s2t()
+    if converter is not None:
+        try:
+            return converter.convert(str(text))
+        except Exception:
+            pass
+    # 退路：逐字高频表
+    return "".join(_S2T_FALLBACK.get(ch, ch) for ch in str(text))
+
+
+def _s2t_blocks(blocks: List[Dict]) -> List[Dict]:
+    """对 text_blocks / blocks 做简→繁（含 chars[].char）。"""
+    out: List[Dict] = []
+    for block in blocks or []:
+        item = dict(block)
+        if "text" in item:
+            item["text"] = simplify_to_traditional(str(item.get("text") or ""))
+        chars = item.get("chars")
+        if isinstance(chars, list):
+            converted = []
+            for entry in chars:
+                if not isinstance(entry, dict):
+                    converted.append(entry)
+                    continue
+                mapped = dict(entry)
+                if "char" in mapped:
+                    mapped["char"] = simplify_to_traditional(
+                        str(mapped.get("char") or "")
+                    )
+                converted.append(mapped)
+            item["chars"] = converted
+        out.append(item)
+    return out
+
 
 class OCRUnavailableError(RuntimeError):
     pass
@@ -357,6 +577,7 @@ class OCREngine:
         )
         for index, block in enumerate(blocks, 1):
             block["reading_order"] = index
+        blocks = _s2t_blocks(blocks)
         confidence = (
             sum(block["confidence"] for block in blocks) / len(blocks)
             if blocks
@@ -418,6 +639,7 @@ class OCREngine:
             block["block_id"] = index
             block["reading_order"] = index
 
+        blocks = _s2t_blocks(blocks)
         confidence = (
             sum(block["confidence"] for block in blocks) / len(blocks)
             if blocks
