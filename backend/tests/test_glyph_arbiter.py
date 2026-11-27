@@ -7,6 +7,7 @@ from ai_service import UNCERTAIN_MARK
 from glyph_arbiter import (
     GlyphArbiter,
     approximate_char_boxes,
+    both_engines_low_confidence,
     majority_vote,
     prepare_digram_crop,
     prepare_glyph_crop,
@@ -429,11 +430,49 @@ class ConflictCharCropArbitrationTests(unittest.TestCase):
                 }
             ],
             arbiter,
+            primary_confidence=0.85,
+            secondary_confidence=0.8,
         )
         self.assertTrue(decisions)
         self.assertTrue(seen_shapes)
         self.assertGreaterEqual(min(seen_shapes[0]), 224)
         self.assertIn("組", text)
+
+    def test_both_engines_low_confidence_helper(self):
+        self.assertTrue(both_engines_low_confidence(0.41, 0.35))
+        self.assertFalse(both_engines_low_confidence(0.41, 0.7))
+        self.assertFalse(both_engines_low_confidence(0.41, None))
+
+    def test_dual_engine_low_confidence_skips_vlm(self):
+        from workflow import DocumentWorkflow
+
+        ai = Mock()
+        ai.supports_vision = True
+        ai._vision_json = Mock(
+            return_value={"glyph": "組", "confidence": 0.99, "reason": "清晰"}
+        )
+        arbiter = GlyphArbiter(ai)
+        image = np.ones((40, 80, 3), dtype=np.uint8) * 240
+        wf = DocumentWorkflow.__new__(DocumentWorkflow)
+        text, decisions = wf._apply_glyph_arbitration(
+            image,
+            "組織",
+            [
+                {
+                    "index": 0,
+                    "candidates": ["組", "租"],
+                    "engines": {"paddleocr": "組", "rapidocr": "租"},
+                }
+            ],
+            arbiter,
+            primary_confidence=0.41,
+            secondary_confidence=0.35,
+        )
+        ai._vision_json.assert_not_called()
+        arb = decisions[0].get("arbitration") or {}
+        self.assertEqual("dual-engine-low-confidence", arb.get("source"))
+        self.assertEqual(UNCERTAIN_MARK, arb.get("glyph"))
+        self.assertIn(UNCERTAIN_MARK, text)
 
 
 class PaddleWordBoxParseTests(unittest.TestCase):

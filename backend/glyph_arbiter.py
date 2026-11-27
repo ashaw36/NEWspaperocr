@@ -25,6 +25,8 @@ from failure_gate import CONFUSABLE_GLYPHS, DIGRAM_PROBES, collect_char_suspects
 DEFAULT_MIN_CONFIDENCE = 0.75
 # 块级置信度低于此阈值时，对形近字做单字仲裁（形近命中本身已强制，此值作辅信号）。
 DEFAULT_BLOCK_SCORE_THRESHOLD = 0.72
+# 双引擎整段置信都低于此值时，跳过冲突 VLM，直接〔待辨〕（防假冲突风暴）。
+DEFAULT_DUAL_ENGINE_LOW_CONF = 0.6
 # 单字裁切供数：VLM 辨识所需最小边长（原 64 过小）。
 DEFAULT_GLYPH_MIN_SIDE = 224
 # 竖长 crop 高宽比超过此值 → 视为未摆正竖排，旋转 90°CW。
@@ -792,6 +794,20 @@ def _reason_has_negation(reason: str) -> bool:
     if not text:
         return False
     return any(hint in text for hint in VLM_NEGATION_HINTS)
+
+
+def both_engines_low_confidence(
+    primary: float | None,
+    secondary: float | None,
+    threshold: float = DEFAULT_DUAL_ENGINE_LOW_CONF,
+) -> bool:
+    """两路引擎整段置信均低于阈值 → 不宜大规模交叉仲裁。"""
+    if primary is None or secondary is None:
+        return False
+    try:
+        return float(primary) < float(threshold) and float(secondary) < float(threshold)
+    except (TypeError, ValueError):
+        return False
 
 
 def majority_vote(candidates: Sequence[str]) -> Dict:

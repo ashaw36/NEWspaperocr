@@ -1115,9 +1115,14 @@ class DocumentWorkflow:
         """对多引擎冲突字做候选约束仲裁；失败则多数投票或〔待辨〕。
 
         单字供数：按紧凑串均分近似框 → ``prepare_glyph_crop``（摆正/224px/动态 pad）。
+        双引擎整段置信均低时跳过 VLM，直接〔待辨〕（防假冲突风暴）。
         """
-        del primary_confidence, secondary_confidence  # P1-E 低置信闸接线预留
-        from glyph_arbiter import approximate_char_boxes, prepare_glyph_crop
+        from glyph_arbiter import (
+            DEFAULT_DUAL_ENGINE_LOW_CONF,
+            approximate_char_boxes,
+            both_engines_low_confidence,
+            prepare_glyph_crop,
+        )
 
         if not conflicts:
             return text, []
@@ -1125,6 +1130,9 @@ class DocumentWorkflow:
         # 仲裁针对紧凑串；再映射回原文过复杂，这里用 consensus 紧凑串重建
         chars = list(compact)
         decisions: List[Dict] = []
+        skip_vlm = both_engines_low_confidence(
+            primary_confidence, secondary_confidence
+        )
 
         # prepared 图已是 OCR 朝向（竖排已旋转），按横排均分近似单字框
         char_boxes: List[Dict] = []
@@ -1146,7 +1154,19 @@ class DocumentWorkflow:
             engines = conflict.get("engines")
             engines_dict = engines if isinstance(engines, dict) else None
 
-            if arbiter.available:
+            if skip_vlm:
+                decision = {
+                    "glyph": UNCERTAIN_MARK,
+                    "confidence": 0.0,
+                    "source": "dual-engine-low-confidence",
+                    "candidates": candidates,
+                    "reason": (
+                        f"双引擎置信均<{DEFAULT_DUAL_ENGINE_LOW_CONF}，"
+                        "跳过冲突 VLM，标待辨"
+                    ),
+                    "engines": engines_dict,
+                }
+            elif arbiter.available:
                 vision_input = crop_image
                 if char_boxes and 0 <= idx < len(char_boxes):
                     glyph_crop = prepare_glyph_crop(
