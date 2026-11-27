@@ -24,6 +24,7 @@ from layout_engine import LayoutEngine
 from ocr_engine import OCREngine, assess_quality, prepare_crop_for_ocr
 from pdf_processor import PDFProcessor
 from task_store import TaskStore, utc_now
+from transcript_text import choose_transcript_text
 from transcription_agent import TranscriptionAgent
 
 # LLM 聚合非确定性兜底：最多重试次数（含首次）。
@@ -1956,11 +1957,13 @@ class DocumentWorkflow:
         lines = []
         for raw_page in sorted(raw["pages"], key=lambda page: page["page_number"]):
             corrected_page = corrected_by_page.get(raw_page["page_number"])
-            text = (
-                corrected_page.get("corrected_text", raw_page.get("raw_text", ""))
-                if corrected_page
-                else raw_page.get("raw_text", "")
-            )
+            if corrected_page:
+                # 优先 articles 拼接正文；乱码/低质量时回退 corrected_text
+                text = choose_transcript_text(corrected_page) or raw_page.get(
+                    "raw_text", ""
+                )
+            else:
+                text = raw_page.get("raw_text", "")
             lines.extend(
                 [f"========== Page {raw_page['page_number']} ==========", text, ""]
             )
