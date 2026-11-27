@@ -635,24 +635,25 @@ def _dynamic_pad_xy(
 ) -> tuple[int, int]:
     short = min(bw, bh)
     if pad_ratio is None:
+        # 180 DPI 单字约 40–50px：加大 pad 防切边
         if short < 32:
-            base = 0.22
+            base = 0.28
         elif short < 48:
-            base = 0.18
+            base = 0.22
         elif short < 80:
-            base = 0.15
+            base = 0.18
         else:
-            base = 0.12
+            base = 0.14
     else:
         base = float(pad_ratio)
     # 略加大短边方向 pad，减少切笔；长边稍收，减轻邻字
-    pad_short = max(2, int(round(short * base)))
+    pad_short = max(4, int(round(short * base)))
     if bw <= bh:
         pad_x = pad_short
-        pad_y = max(2, int(round(bh * base * 0.9)))
+        pad_y = max(4, int(round(bh * base * 0.9)))
     else:
         pad_y = pad_short
-        pad_x = max(2, int(round(bw * base * 0.9)))
+        pad_x = max(4, int(round(bw * base * 0.9)))
     return pad_x, pad_y
 
 

@@ -354,6 +354,18 @@ class GlyphCropPrepTests(unittest.TestCase):
         # 摆正后应变扁宽（原 160h×50w → 旋转后约 50h×160w 再放大）
         self.assertGreaterEqual(crop.shape[1], crop.shape[0])
 
+    def test_prepare_glyph_crop_180dpi_tiny_char_reaches_min_side(self):
+        """模拟 180 DPI 约 43px 单字：动态 pad 后 min_side≥224。"""
+        image = np.ones((80, 80, 3), dtype=np.uint8) * 245
+        image[18:61, 18:61] = 20  # ~43px ink box
+        crop = prepare_glyph_crop(
+            image,
+            [[18, 18], [61, 18], [61, 61], [18, 61]],
+            min_side=224,
+        )
+        self.assertIsNotNone(crop)
+        self.assertGreaterEqual(min(crop.shape[:2]), 224)
+
     def test_maybe_upright_skips_landscape(self):
         wide = np.ones((40, 80, 3), dtype=np.uint8) * 255
         out = _maybe_upright_glyph(wide)
@@ -379,6 +391,49 @@ class GlyphCropPrepTests(unittest.TestCase):
         self.assertIsNotNone(crop)
         # 两字横拼后应明显更宽
         self.assertGreater(crop.shape[1], crop.shape[0])
+
+
+class ConflictCharCropArbitrationTests(unittest.TestCase):
+    def test_workflow_conflict_arbitration_uses_glyph_crop(self):
+        """冲突仲裁应把单字 crop（≥224）送给 VLM，而非整列。"""
+        from workflow import DocumentWorkflow
+
+        seen_shapes = []
+
+        ai = Mock()
+        ai.supports_vision = True
+
+        def _vision(path, prompt, max_tokens=400):
+            import cv2
+
+            img = cv2.imread(str(path))
+            if img is not None:
+                seen_shapes.append(img.shape[:2])
+            return {"glyph": "組", "confidence": 0.9, "reason": "糸旁可見"}
+
+        ai._vision_json = Mock(side_effect=_vision)
+        arbiter = GlyphArbiter(ai, min_confidence=0.75)
+        # 横长列：两字
+        image = np.ones((40, 80, 3), dtype=np.uint8) * 240
+        image[5:35, 5:35] = 30
+        image[5:35, 45:75] = 30
+        wf = DocumentWorkflow.__new__(DocumentWorkflow)
+        text, decisions = wf._apply_glyph_arbitration(
+            image,
+            "組織",
+            [
+                {
+                    "index": 0,
+                    "candidates": ["組", "租"],
+                    "engines": {"paddleocr": "組", "rapidocr": "租"},
+                }
+            ],
+            arbiter,
+        )
+        self.assertTrue(decisions)
+        self.assertTrue(seen_shapes)
+        self.assertGreaterEqual(min(seen_shapes[0]), 224)
+        self.assertIn("組", text)
 
 
 class PaddleWordBoxParseTests(unittest.TestCase):

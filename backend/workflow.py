@@ -990,7 +990,14 @@ class DocumentWorkflow:
             arbitrations: List[Dict] = []
             if conflicts and arbiter is not None:
                 text, arbitrations = self._apply_glyph_arbitration(
-                    prepared, text, conflicts, arbiter
+                    prepared,
+                    text,
+                    conflicts,
+                    arbiter,
+                    primary_confidence=float(recognition.get("confidence") or 0.0),
+                    secondary_confidence=float(
+                        recognition.get("secondary_confidence") or 0.0
+                    ),
                 )
             ink_ratio = self._ink_ratio(crop)
             has_ink = ink_ratio >= 0.004
@@ -1101,22 +1108,56 @@ class DocumentWorkflow:
         text: str,
         conflicts: List[Dict],
         arbiter: GlyphArbiter,
+        *,
+        primary_confidence: float | None = None,
+        secondary_confidence: float | None = None,
     ) -> tuple[str, List[Dict]]:
-        """对多引擎冲突字做候选约束仲裁；失败则多数投票或〔待辨〕。"""
+        """对多引擎冲突字做候选约束仲裁；失败则多数投票或〔待辨〕。
+
+        单字供数：按紧凑串均分近似框 → ``prepare_glyph_crop``（摆正/224px/动态 pad）。
+        """
+        del primary_confidence, secondary_confidence  # P1-E 低置信闸接线预留
+        from glyph_arbiter import approximate_char_boxes, prepare_glyph_crop
+
         if not conflicts:
             return text, []
         compact = "".join(ch for ch in text if not ch.isspace())
         # 仲裁针对紧凑串；再映射回原文过复杂，这里用 consensus 紧凑串重建
         chars = list(compact)
         decisions: List[Dict] = []
+
+        # prepared 图已是 OCR 朝向（竖排已旋转），按横排均分近似单字框
+        char_boxes: List[Dict] = []
+        if (
+            crop_image is not None
+            and getattr(crop_image, "size", 0)
+            and compact
+        ):
+            h, w = crop_image.shape[:2]
+            char_boxes = approximate_char_boxes(
+                [[0, 0], [w, 0], [w, h], [0, h]],
+                compact,
+                direction="horizontal-ltr",
+            )
+
         for conflict in conflicts:
             idx = int(conflict.get("index") or 0)
             candidates = list(conflict.get("candidates") or [])
             engines = conflict.get("engines")
             engines_dict = engines if isinstance(engines, dict) else None
+
             if arbiter.available:
+                vision_input = crop_image
+                if char_boxes and 0 <= idx < len(char_boxes):
+                    glyph_crop = prepare_glyph_crop(
+                        crop_image,
+                        char_boxes[idx].get("bbox"),
+                        direction="horizontal-ltr",
+                    )
+                    if glyph_crop is not None and getattr(glyph_crop, "size", 0):
+                        vision_input = glyph_crop
                 decision = arbiter.arbitrate(
-                    crop_image, candidates, engines=engines_dict
+                    vision_input, candidates, engines=engines_dict
                 )
             else:
                 # 无视觉：空引擎单候选不得多数投票盲过
