@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock
 
 from ai_service import UNCERTAIN_MARK
-from transcription_agent import TranscriptionAgent
+from transcription_agent import TranscriptionAgent, region_needs_vision_reocr
 
 
 class TranscriptionAgentTests(unittest.TestCase):
@@ -428,6 +428,147 @@ class CollationReportWriteTests(unittest.TestCase):
         doc = result["collation_report"]["document"]
         self.assertEqual("大公報", doc["title"])
         self.assertIn("民國三十四年", doc["date"])
+
+    def test_region_needs_vision_reocr_for_ocr_failed(self):
+        self.assertTrue(
+            region_needs_vision_reocr(
+                {"ocr_failed": True, "raw_text": "", "confidence": 0.0}
+            )
+        )
+        self.assertTrue(
+            region_needs_vision_reocr(
+                {"has_ink": True, "raw_text": "", "confidence": 0.9}
+            )
+        )
+        self.assertTrue(
+            region_needs_vision_reocr(
+                {
+                    "has_ink": True,
+                    "raw_text": "殘",
+                    "confidence": 0.2,
+                }
+            )
+        )
+        self.assertFalse(
+            region_needs_vision_reocr(
+                {
+                    "ocr_failed": False,
+                    "has_ink": True,
+                    "raw_text": "正常正文",
+                    "confidence": 0.9,
+                }
+            )
+        )
+
+    def test_self_check_flags_ocr_failed_regions(self):
+        agent = TranscriptionAgent(ai=None)
+        issues = agent.self_check(
+            {"corrected_text": "標題", "articles": [{"id": "a1", "body": "標題"}]},
+            [{"region_id": "r1", "raw_text": "", "ocr_failed": True}],
+            {
+                "check": {
+                    "ok": False,
+                    "missing_regions": 0,
+                    "pending_regions": 0,
+                    "ocr_failed_regions": 2,
+                    "warnings": ["覆盖可疑"],
+                }
+            },
+        )
+        self.assertTrue(any("OCR失败" in i for i in issues))
+
+    def test_pre_reocr_fills_ocr_failed_before_aggregate(self):
+        """有墨无字区域应在首轮聚合前被视觉补录回填。"""
+        agent = TranscriptionAgent(ai=None, max_rounds=1)
+        regions = [
+            {
+                "region_id": "r1",
+                "raw_text": "",
+                "final_region_text": "",
+                "confidence": 0.0,
+                "ocr_failed": True,
+                "has_ink": True,
+            },
+            {
+                "region_id": "r2",
+                "raw_text": "已有正文",
+                "confidence": 0.9,
+            },
+        ]
+        seen = {"texts": []}
+
+        def reocr_region(region):
+            self.assertEqual("r1", region["region_id"])
+            return {
+                **region,
+                "raw_text": "視覺補錄正文一段",
+                "final_region_text": "視覺補錄正文一段",
+                "confidence": 0.8,
+            }
+
+        def aggregate_once(regs):
+            seen["texts"] = [
+                str(r.get("raw_text") or "") for r in regs if r.get("region_id") == "r1"
+            ]
+            return {
+                "articles": [
+                    {
+                        "id": "a1",
+                        "title": "t",
+                        "subtitle": "",
+                        "body": "視覺補錄正文一段\n已有正文",
+                    }
+                ],
+                "corrected_text": "視覺補錄正文一段\n已有正文",
+                "warnings": [],
+            }
+
+        result = agent.run(
+            page_number=1,
+            regions=regions,
+            aggregate_once=aggregate_once,
+            reocr_region=reocr_region,
+            coverage={
+                "check": {
+                    "ok": True,
+                    "missing_regions": 0,
+                    "pending_regions": 0,
+                    "ocr_failed_regions": 0,
+                    "warnings": [],
+                }
+            },
+        )
+        self.assertEqual(["視覺補錄正文一段"], seen["texts"])
+        self.assertIn("視覺補錄正文一段", result["corrected_text"])
+
+    def test_refurnace_reocr_on_ocr_failed_issue(self):
+        agent = TranscriptionAgent(ai=None)
+        regions = [
+            {
+                "region_id": "r10",
+                "raw_text": "",
+                "confidence": 0.0,
+                "ocr_failed": True,
+                "has_ink": True,
+                "ocr_conflicts": [],
+            }
+        ]
+
+        def reocr_region(region):
+            return {
+                **region,
+                "raw_text": "補上的字",
+                "final_region_text": "補上的字",
+            }
+
+        updated = agent.refurnace(
+            regions,
+            ["OCR失败 1 个区域（有墨无字）"],
+            reocr_region=reocr_region,
+        )
+        self.assertEqual("補上的字", updated[0]["raw_text"])
+        self.assertFalse(updated[0].get("ocr_failed"))
+        self.assertTrue(updated[0].get("_refurnaced"))
 
 
 if __name__ == "__main__":

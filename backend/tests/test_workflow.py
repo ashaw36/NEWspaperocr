@@ -493,5 +493,81 @@ class DocumentWorkflowTests(unittest.TestCase):
         )
 
 
+class VisionReocrRegionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = TaskStore(Path(self.tmp.name))
+        self.task = self.store.create("reocr.pdf", {"dpi": 72, "max_pages": 1})
+        self.tid = self.task["id"]
+        task_dir = self.store.task_dir(self.tid)
+        (task_dir / "crops").mkdir(parents=True, exist_ok=True)
+        (task_dir / "pages").mkdir(parents=True, exist_ok=True)
+        crop = np.full((40, 20, 3), 255, dtype=np.uint8)
+        cv2.imwrite(str(task_dir / "crops" / "p001_r1.png"), crop)
+        page = np.full((80, 60, 3), 255, dtype=np.uint8)
+        cv2.imwrite(str(task_dir / "pages" / "page_001.png"), page)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_vision_reocr_fills_raw_text_from_transcribe_region(self):
+        class VisionAI:
+            supports_vision = True
+
+            def transcribe_region(self, image_path, region, page_number):
+                return {
+                    "text": "有墨無字區補錄",
+                    "uncertain": "",
+                    "confidence": 0.82,
+                }
+
+        workflow = DocumentWorkflow(self.store, FakeOCR(), VisionAI())
+        region = {
+            "region_id": "r1",
+            "raw_text": "",
+            "final_region_text": "",
+            "ocr_failed": True,
+            "has_ink": True,
+            "confidence": 0.0,
+            "label": "body",
+            "direction": "vertical-rtl",
+            "crop_url": f"/api/tasks/{self.tid}/crops/p001_r1.png",
+        }
+        updated = workflow._vision_reocr_region(
+            task_id=self.tid,
+            page_number=1,
+            page_image=self.store.task_dir(self.tid) / "pages" / "page_001.png",
+            region=region,
+        )
+        self.assertEqual("有墨無字區補錄", updated["raw_text"])
+        self.assertEqual("有墨無字區補錄", updated["final_region_text"])
+        self.assertFalse(updated["ocr_failed"])
+        self.assertTrue(updated.get("_vision_reocr"))
+
+    def test_vision_reocr_empty_does_not_invent_text(self):
+        class EmptyVisionAI:
+            supports_vision = True
+
+            def transcribe_region(self, image_path, region, page_number):
+                return {"text": "", "uncertain": "整块模糊", "confidence": 0.1}
+
+        workflow = DocumentWorkflow(self.store, FakeOCR(), EmptyVisionAI())
+        region = {
+            "region_id": "r1",
+            "raw_text": "",
+            "ocr_failed": True,
+            "crop_url": f"/api/tasks/{self.tid}/crops/p001_r1.png",
+        }
+        updated = workflow._vision_reocr_region(
+            task_id=self.tid,
+            page_number=1,
+            page_image=self.store.task_dir(self.tid) / "pages" / "page_001.png",
+            region=region,
+        )
+        self.assertEqual("", updated.get("raw_text") or "")
+        self.assertTrue(updated.get("ocr_failed"))
+        self.assertTrue(updated.get("vision_reocr_empty"))
+
+
 if __name__ == "__main__":
     unittest.main()

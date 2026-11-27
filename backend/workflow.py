@@ -1833,12 +1833,21 @@ class DocumentWorkflow:
                 direction=direction,
             )
 
+        def reocr_region(region: Dict) -> Dict:
+            return self._vision_reocr_region(
+                task_id=task_id,
+                page_number=page_number,
+                page_image=page_image,
+                region=region,
+            )
+
         result = agent.run(
             page_number=page_number,
             regions=mapped_regions,
             aggregate_once=aggregate_once,
             coverage=coverage,
             task=task,
+            reocr_region=reocr_region,
         )
         report = result.get("collation_report")
         if report:
@@ -1861,6 +1870,101 @@ class DocumentWorkflow:
                     }
                 )
         return result
+
+    def _vision_reocr_region(
+        self,
+        *,
+        task_id: str,
+        page_number: int,
+        page_image: Path,
+        region: Dict,
+    ) -> Dict:
+        """对 ocr_failed / 极低置信区域：裁切 → 视觉忠实转写 → 回填文本。
+
+        只做字形转写，不编造；看不清则保持原状（调用方仍可标〔待辨〕）。
+        """
+        updated = dict(region)
+        if not getattr(self.ai, "supports_vision", False):
+            return updated
+        if not hasattr(self.ai, "transcribe_region"):
+            return updated
+
+        crop_path = self._resolve_region_crop_path(
+            task_id=task_id,
+            page_number=page_number,
+            page_image=page_image,
+            region=region,
+        )
+        if crop_path is None or not crop_path.exists():
+            return updated
+
+        try:
+            visual = self.ai.transcribe_region(crop_path, region, page_number)
+        except Exception:
+            return updated
+
+        text = str((visual or {}).get("text") or "").strip()
+        if not text:
+            # 整块不可辨：不编造，保留原空/原文
+            uncertain = str((visual or {}).get("uncertain") or "").strip()
+            if uncertain:
+                updated["visual_uncertain"] = uncertain
+            updated["vision_reocr_empty"] = True
+            return updated
+
+        updated["raw_text"] = text
+        updated["final_region_text"] = text
+        updated["visual_text"] = text
+        try:
+            conf = float((visual or {}).get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        updated["confidence"] = max(float(region.get("confidence") or 0.0), conf)
+        updated["visual_confidence"] = conf
+        updated["ocr_failed"] = False
+        updated["_vision_reocr"] = True
+        if (visual or {}).get("uncertain"):
+            updated["visual_uncertain"] = str(visual.get("uncertain") or "")
+        return updated
+
+    def _resolve_region_crop_path(
+        self,
+        *,
+        task_id: str,
+        page_number: int,
+        page_image: Path,
+        region: Dict,
+    ) -> Path | None:
+        """解析区域裁切图：优先已有 crops，否则按 bbox 从整页重裁。"""
+        crops_dir = self.store.task_dir(task_id) / "crops"
+        region_id = str(region.get("region_id") or region.get("id") or "")
+        crop_url = str(region.get("crop_url") or "")
+        candidates = []
+        if crop_url:
+            candidates.append(crops_dir / Path(crop_url).name)
+        if region.get("crop_path"):
+            candidates.append(Path(region["crop_path"]))
+        if region_id:
+            candidates.append(crops_dir / f"p{page_number:03d}_{region_id}.png")
+        for path in candidates:
+            if path and Path(path).exists():
+                return Path(path)
+
+        bbox = region.get("bbox")
+        if not bbox or not page_image or not Path(page_image).exists():
+            return None
+        image = read_image(page_image)
+        if image is None:
+            return None
+        try:
+            crop, _pixel = self._crop(image, bbox)
+        except Exception:
+            return None
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        out = crops_dir / f"p{page_number:03d}_{region_id or 'reocr'}.png"
+        if write_image(out, crop):
+            return out
+        return None
 
     def _aggregate_with_retry(
         self,
