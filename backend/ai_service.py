@@ -31,6 +31,7 @@ FAITHFULNESS_CONSTITUTION = f"""
 - 禁止整句替换或同义改写；原文不通顺、重复、有误也必须照录。
 - 全文使用繁体；保留异体字、旧字形、历史用语、原文标点与原文分段。
 - 旧约定「□」一律改为「{UNCERTAIN_MARK}」。
+- 禁止为减少「{UNCERTAIN_MARK}」而猜测或编造；看不清就保留「{UNCERTAIN_MARK}」。
 
 【忠实度自检（输出 JSON 前逐条默查）】
 - 有没有改写/润色原文措辞？
@@ -38,6 +39,7 @@ FAITHFULNESS_CONSTITUTION = f"""
 - 有没有漏字、漏行、漏段？
 - 有没有改动数字/专名/时间？
 - 有没有为通顺而调序或擅自分段？
+- 有没有无字形依据却填字？
 若任一项为「有」，必须改回忠实原文或标「{UNCERTAIN_MARK}」后再输出。
 """.strip()
 
@@ -312,17 +314,26 @@ OCR 区域：
     def _aggregate_by_regions_prompt(
         self, page_number: int, regions: List[Dict], direction: str, hint: str = ""
     ) -> str:
-        prompt = f"""你是民国报刊忠实誊录员。输入是第 {page_number} 页已按视觉版面分区、且栏内已按阅读方向排好序的竖排繁体文本。
+        prompt = f"""你是民国报刊忠实誊录员兼版式编辑。输入是第 {page_number} 页已按视觉版面分区、且栏内已按阅读方向排好序的竖排繁体文本。
 页面默认阅读方向：{direction}（vertical-rtl = 栏右→左、栏内上→下；horizontal-ltr = 行上→下、行内左→右）。
-每个 region 已带 article_id / label / direction / 排序后文本；同一 article_id 的多个 region 通常是同一篇文章的相邻栏。
+每个 region 已带 region_id / order / label / article_id / direction / 排序后文本。
+
+⚠️ 关键：article_id 只是计算机视觉的【初步】分组参考。这份报纸版面往往极复杂，视觉分组可能把同一篇文章拆散到不同 article_id，或把相邻文章误并到同一 article_id。你必须以【语义】为准重新判断每个文本块的归属，不可机械照搬 article_id。
+
+归并原则（按优先级）：
+1. 语义连贯优先：两块文字若内容连续（同一事件/主题、前后句衔接、时间地点人物一致、措辞呼应），即使 article_id 不同也必须归为同一篇文章。
+2. 标题归属：标题区域与其下方/旁的正文若语义呼应，归为一篇（标题+副标题+正文）。
+3. 跨栏接续：竖排报纸一篇文章常跨多个相邻栏，栏间文字按阅读顺序自然接续，应合并。
+4. 边界判断：遇到新标题、新主题、或明显的视觉分隔（报头、广告框、启事、横线）才切分新文章。
+5. 禁止跨文混接：不同主题的散块绝不硬拼；宁可分成独立小块并在 warnings 说明，也不得张冠李戴。
 
 {FAITHFULNESS_CONSTITUTION}
 
 任务（按优先级）：
-1. 跨栏归并：按 article_id 与栏位接续将相关 region 合并为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留栏/段换行层次，不得把整页粘成一行。
-2. 纠错：仅纠正有字形证据支持的明显 OCR 错字；保留繁体、异体字、历史措辞、人名地名与原文标点；不可读处用「{UNCERTAIN_MARK}」。
+1. 按语义把区域文本聚合为完整文章，正确区分报头(masthead)/标题/副标题/正文/广告(advertisement)/启事；保留栏/段换行层次，不得把整页粘成一行。
+2. 纠错：仅纠正有字形证据支持的明显 OCR 错字；保留繁体、异体字、历史措辞、人名地名与原文标点；不可读处用「{UNCERTAIN_MARK}」。保留输入中已有的「{UNCERTAIN_MARK}」，禁止猜测填字。
 3. 定标题：从已分组文本中识别标题/副标题，不要凭空编造标题。
-4. 按报纸阅读顺序输出文章；不得为通顺而调序或擅自分段。
+4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；不得为通顺而调序或擅自分段。
 
 只返回一个 JSON 对象：
 {{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"region_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
@@ -430,7 +441,7 @@ OCR 区域：
 
 任务（按优先级）：
 1. 跨栏/跨区域将文本块聚合为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留换行与栏位层次。
-2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；保留繁体、历史措辞与人名地名；不可读处用「{UNCERTAIN_MARK}」。
+2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；保留繁体、历史措辞与人名地名；不可读处用「{UNCERTAIN_MARK}」。保留输入中已有的「{UNCERTAIN_MARK}」，禁止猜测填字。
 3. 按报纸阅读顺序排列文章；禁止润色、禁止语义替换、禁止补删字。
 
 只返回一个 JSON 对象：

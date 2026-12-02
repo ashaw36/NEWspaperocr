@@ -146,6 +146,12 @@ class AIServiceTests(unittest.TestCase):
         self.assertIn("標題文字", prompt)
         self.assertIn("正文文字", prompt)
         self.assertIn("保留繁体", prompt)
+        self.assertIn("禁止猜测填字", prompt)
+        self.assertIn("article_id 只是计算机视觉的【初步】分组参考", prompt)
+        self.assertIn("语义连贯优先", prompt)
+        self.assertIn("跨栏接续", prompt)
+        self.assertIn("禁止跨文混接", prompt)
+        self.assertNotIn("回原图影像逐字辨认", prompt)
         self._assert_faithfulness_constraints(prompt)
 
     def test_aggregate_prompt_includes_faithfulness_constitution(self):
@@ -218,6 +224,19 @@ class AIServiceTests(unittest.TestCase):
         self._assert_faithfulness_constraints(transcribe_prompt)
         self.assertIn("〔待辨〕", transcribe_prompt)
         self.assertNotIn("Use □", transcribe_prompt)
+
+        service.transcribe_region(
+            "crop.jpg",
+            {
+                "label": "body",
+                "direction": "vertical-rtl",
+                "raw_text": "甲〔待辨〕丙",
+            },
+            page_number=2,
+        )
+        no_draft_prompt = service._vision_json.call_args.args[1]
+        self.assertNotIn("OCR 草稿", no_draft_prompt)
+        self.assertNotIn("对每个待辨位置逐字辨认", no_draft_prompt)
 
     def _assert_faithfulness_constraints(self, prompt: str) -> None:
         self.assertIn("忠实誊录宪法", prompt)

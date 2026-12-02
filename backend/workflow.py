@@ -23,6 +23,7 @@ from image_io import read_image, write_image
 from layout_engine import LayoutEngine
 from ocr_engine import OCREngine, assess_quality, prepare_crop_for_ocr
 from pdf_processor import PDFProcessor
+from qwen_ocr import QwenColumnOCR, columnwise_qwen_enabled
 from task_store import TaskStore, utc_now
 from transcript_text import choose_transcript_text
 from transcription_agent import TranscriptionAgent
@@ -63,6 +64,18 @@ class DocumentWorkflow:
     def __init__(self, store: TaskStore, ocr: OCREngine, ai: AIService):
         self.store, self.ocr, self.ai = store, ocr, ai
         self.layout = LayoutEngine()
+        self._qwen_ocr: QwenColumnOCR | None = None
+
+    def _get_qwen_ocr(self) -> QwenColumnOCR | None:
+        """懒加载列级 qwen-vl-ocr；不可用时返回 None。"""
+        if self._qwen_ocr is not None:
+            return self._qwen_ocr if self._qwen_ocr.available else None
+        try:
+            engine = QwenColumnOCR()
+        except Exception:
+            return None
+        self._qwen_ocr = engine
+        return engine if engine.available else None
 
     def analyze_layout(
         self, task_id: str, max_pages_override: int | None = None
@@ -660,9 +673,11 @@ class DocumentWorkflow:
     def run_columnwise_ocr(
         self, task_id: str, page_numbers: List[int] | None = None
     ) -> None:
-        """逐列旋转 OCR：按视觉 region bbox 裁剪后单独 OCR，保证栏内阅读顺序。
+        """逐列/逐区 OCR：按视觉 region bbox 裁剪后单独识别，保证栏内阅读顺序。
 
-        文字只信 RapidOCR；视觉仅提供 region 边界。无 layout regions 时回退整页路径。
+        竖排繁体默认优先 qwen-vl-ocr 列级转写（COLUMNWISE_OCR_ENGINE=auto|qwen），
+        失败回退 RapidOCR/PaddleOCR；视觉仅提供 region 边界。无 layout regions 时回退整页路径。
+        禁止整页调用 qwen（百炼内容审核会拦截）。
         """
         try:
             task = self.store.load(task_id)
@@ -961,11 +976,14 @@ class DocumentWorkflow:
         task_id: str,
         page_number: int,
     ) -> List[Dict]:
-        """对每个视觉 region 单独裁剪、旋转 OCR；不调用视觉转录。
+        """对每个视觉 region 单独裁剪 OCR。
 
-        可选：多引擎交叉（recognize_consensus）+ 冲突处字形仲裁。
+        竖排优先 qwen-vl-ocr 列级转写（不旋转原 crop）；失败或未启用时回退本地引擎
+        （prepare_crop_for_ocr 旋转 + RapidOCR/PaddleOCR），可选多引擎交叉与字形仲裁。
         """
         arbiter = GlyphArbiter(self.ai) if getattr(self, "ai", None) else None
+        prefer_qwen = columnwise_qwen_enabled(page_direction)
+        qwen = self._get_qwen_ocr() if prefer_qwen else None
         mapped: List[Dict] = []
         for index, region in enumerate(
             sorted(layout_regions, key=lambda item: int(item.get("order") or 0)), 1
@@ -973,15 +991,44 @@ class DocumentWorkflow:
             region_id = str(region.get("id") or f"r{index}")
             direction = region.get("direction") or page_direction
             crop, pixel_box = self._crop(image, region["bbox"])
-            prepared = prepare_crop_for_ocr(crop, direction)
             crop_path = crops_dir / f"p{page_number:03d}_{region_id}.png"
             write_image(crop_path, crop)
-            if hasattr(self.ocr, "recognize_consensus"):
-                recognition = self.ocr.recognize_consensus(prepared, direction)
-            else:
-                recognition = self.ocr.recognize(prepared, direction)
+            ink_ratio = self._ink_ratio(crop)
+            has_ink = ink_ratio >= 0.004
+            label = region.get("label") or "body"
+
+            recognition: Dict = {}
+            prepared = None
+            used_qwen = False
+            qwen_error: str | None = None
+            region_prefer_qwen = prefer_qwen and columnwise_qwen_enabled(direction)
+
+            if qwen is not None and region_prefer_qwen:
+                try:
+                    recognition = qwen.recognize_crop(crop, direction=direction)
+                    used_qwen = bool(str(recognition.get("full_text") or "").strip())
+                    if not used_qwen and has_ink:
+                        qwen_error = "qwen returned empty on inky crop"
+                        used_qwen = False
+                except Exception as error:
+                    qwen_error = str(error)
+                    used_qwen = False
+                    recognition = {}
+
+            if not used_qwen:
+                prepared = prepare_crop_for_ocr(crop, direction)
+                if hasattr(self.ocr, "recognize_consensus"):
+                    recognition = self.ocr.recognize_consensus(prepared, direction)
+                else:
+                    recognition = self.ocr.recognize(prepared, direction)
+                if qwen_error:
+                    recognition = dict(recognition)
+                    recognition["qwen_fallback_reason"] = qwen_error
+
+            # qwen 未旋转：页坐标直接平移；本地竖排仍需撤销 90°CW。
+            map_direction = "horizontal-ltr" if used_qwen else direction
             page_blocks = self._map_crop_blocks_to_page(
-                recognition.get("text_blocks") or [], pixel_box, direction
+                recognition.get("text_blocks") or [], pixel_box, map_direction
             )
             for reading_index, block in enumerate(page_blocks, 1):
                 block["region_id"] = region_id
@@ -989,7 +1036,12 @@ class DocumentWorkflow:
             text = recognition.get("full_text") or ""
             conflicts = list(recognition.get("conflicts") or [])
             arbitrations: List[Dict] = []
-            if conflicts and arbiter is not None:
+            if (
+                not used_qwen
+                and conflicts
+                and arbiter is not None
+                and prepared is not None
+            ):
                 text, arbitrations = self._apply_glyph_arbitration(
                     prepared,
                     text,
@@ -1000,9 +1052,6 @@ class DocumentWorkflow:
                         recognition.get("secondary_confidence") or 0.0
                     ),
                 )
-            ink_ratio = self._ink_ratio(crop)
-            has_ink = ink_ratio >= 0.004
-            label = region.get("label") or "body"
             # P1 FailureGate：A 大段失败 / B 单字可疑（形近无视置信度）
             gate = evaluate_region(
                 text,
@@ -1012,8 +1061,13 @@ class DocumentWorkflow:
                 conflicts=conflicts,
                 label=label,
             )
-            # B：形近强制 + 引擎真字框仲裁（近似均分仅 fallback）
-            if arbiter is not None and arbiter.available:
+            # B：形近强制 + 引擎真字框仲裁（qwen 主结果跳过，避免对干净文本二次扰动）
+            if (
+                not used_qwen
+                and prepared is not None
+                and arbiter is not None
+                and arbiter.available
+            ):
                 text, char_arbs = self._apply_char_glyph_arbitration(
                     prepared,
                     text,
@@ -1044,6 +1098,14 @@ class DocumentWorkflow:
                 quality["flags"] = flags
                 if gate.get("ocr_failed"):
                     quality["status"] = "needs_review"
+            engines = list(
+                recognition.get("engines")
+                or (
+                    ["qwen-vl-ocr"]
+                    if used_qwen
+                    else [getattr(self.ocr, "backend", None)]
+                )
+            )
             mapped.append(
                 {
                     "region_id": region_id,
@@ -1059,8 +1121,14 @@ class DocumentWorkflow:
                     "quality": quality,
                     "text_blocks": page_blocks,
                     "crop_url": f"/api/tasks/{task_id}/crops/{crop_path.name}",
-                    "engines": recognition.get("engines")
-                    or [getattr(self.ocr, "backend", None)],
+                    "engines": engines,
+                    "ocr_engine": "qwen-vl-ocr" if used_qwen else (
+                        getattr(self.ocr, "backend", None)
+                    ),
+                    "qwen_orientation": (
+                        recognition.get("orientation") if used_qwen else None
+                    ),
+                    "qwen_fallback_reason": recognition.get("qwen_fallback_reason"),
                     "ocr_conflicts": conflicts,
                     "glyph_arbitrations": arbitrations,
                     "secondary_text": recognition.get("secondary_text") or "",
@@ -1833,21 +1901,14 @@ class DocumentWorkflow:
                 direction=direction,
             )
 
-        def reocr_region(region: Dict) -> Dict:
-            return self._vision_reocr_region(
-                task_id=task_id,
-                page_number=page_number,
-                page_image=page_image,
-                region=region,
-            )
-
+        # 不做失败区 / 待辨区视觉补录：誊录稿以 OCR 原文完整输出 + 低置信标注
         result = agent.run(
             page_number=page_number,
             regions=mapped_regions,
             aggregate_once=aggregate_once,
             coverage=coverage,
             task=task,
-            reocr_region=reocr_region,
+            reocr_region=None,
         )
         report = result.get("collation_report")
         if report:
@@ -1879,9 +1940,9 @@ class DocumentWorkflow:
         page_image: Path,
         region: Dict,
     ) -> Dict:
-        """对 ocr_failed / 极低置信区域：裁切 → 视觉忠实转写 → 回填文本。
+        """裁切区域视觉转写（保留工具方法；誊录 Agent 路径已停用，不再自动补录）。
 
-        只做字形转写，不编造；看不清则保持原状（调用方仍可标〔待辨〕）。
+        只做字形转写，不编造；看不清则保持原状。
         """
         updated = dict(region)
         if not getattr(self.ai, "supports_vision", False):
@@ -2061,13 +2122,10 @@ class DocumentWorkflow:
         lines = []
         for raw_page in sorted(raw["pages"], key=lambda page: page["page_number"]):
             corrected_page = corrected_by_page.get(raw_page["page_number"])
-            if corrected_page:
-                # 优先 articles 拼接正文；乱码/低质量时回退 corrected_text
-                text = choose_transcript_text(corrected_page) or raw_page.get(
-                    "raw_text", ""
-                )
-            else:
-                text = raw_page.get("raw_text", "")
+            # 以 OCR 原文为准完整输出，低置信区域加标注；不因待辨/低置信丢正文
+            text = choose_transcript_text(
+                corrected_page, ocr_page=raw_page
+            ) or raw_page.get("raw_text", "")
             lines.extend(
                 [f"========== Page {raw_page['page_number']} ==========", text, ""]
             )

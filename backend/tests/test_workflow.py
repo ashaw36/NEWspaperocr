@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -300,6 +302,11 @@ class TaskStoreTests(unittest.TestCase):
 
 class DocumentWorkflowTests(unittest.TestCase):
     def setUp(self):
+        # 单元测试默认走本地 OCR，避免 .env 中 QWEN_API_KEY 触发真实列级调用。
+        self._env_patch = patch.dict(
+            os.environ, {"COLUMNWISE_OCR_ENGINE": "local"}, clear=False
+        )
+        self._env_patch.start()
         self.temp = tempfile.TemporaryDirectory()
         self.store = TaskStore(Path(self.temp.name))
         self.workflow = DocumentWorkflow(self.store, FakeOCR(), FakeAI())
@@ -314,6 +321,7 @@ class DocumentWorkflowTests(unittest.TestCase):
         cv2.imwrite(str(pages_dir / "page_002.png"), image)
 
     def tearDown(self):
+        self._env_patch.stop()
         self.temp.cleanup()
 
     @staticmethod
@@ -366,7 +374,8 @@ class DocumentWorkflowTests(unittest.TestCase):
         self.assertTrue(page_one["manually_edited"])
         self.assertEqual([2], [page["page_number"] for page in corrected["pages"]])
         self.assertIn("人工修订文本", corrected["full_text"])
-        self.assertIn("校正：识别文本-vertical-rtl", corrected["full_text"])
+        # 誊录稿以 OCR 原文为准（不再优先 AI 校正稿）
+        self.assertIn("识别文本-vertical-rtl", corrected["full_text"])
         self.assertEqual("ocr_ready", self.store.load(task_id)["status"])
 
     def test_rejects_correction_for_page_without_ocr(self):
@@ -491,6 +500,45 @@ class DocumentWorkflowTests(unittest.TestCase):
             [[40.0, 110.0], [40.0, 108.0], [50.0, 108.0], [50.0, 110.0]],
             mapped[0]["bbox"],
         )
+
+    def test_columnwise_prefers_qwen_text_when_enabled(self):
+        """竖排 columnwise 启用 qwen 时用其文本，本地引擎作回退。"""
+        fake_qwen = MagicMock()
+        fake_qwen.available = True
+        fake_qwen.recognize_crop.return_value = {
+            "full_text": "北平新組織成立說",
+            "confidence": 0.93,
+            "text_blocks": [
+                {
+                    "text": "北平新組織成立說",
+                    "confidence": 0.93,
+                    "bbox": [[0, 0], [10, 0], [10, 20], [0, 20]],
+                }
+            ],
+            "engines": ["qwen-vl-ocr"],
+            "conflicts": [],
+            "orientation": "vertical",
+            "quality": {"status": "pass", "score": 0.93, "flags": []},
+        }
+        self.workflow.ocr = ColumnOrderFakeOCR()
+        self.workflow._qwen_ocr = fake_qwen
+        self.task["options"]["ocr_mode"] = "columnwise"
+        self.store.save(self.task)
+        with patch.dict(
+            os.environ,
+            {
+                "COLUMNWISE_OCR_ENGINE": "qwen",
+                "QWEN_API_KEY": "sk-test",
+            },
+            clear=False,
+        ):
+            self.workflow.queue_ocr(self.task["id"], [1])
+            self.workflow.run_columnwise_ocr(self.task["id"], [1])
+        result = self.workflow.result(self.task["id"], "ocr")
+        region = result["pages"][0]["regions"][0]
+        self.assertEqual("北平新組織成立說", region["raw_text"])
+        self.assertEqual("qwen-vl-ocr", region.get("ocr_engine"))
+        fake_qwen.recognize_crop.assert_called()
 
 
 class VisionReocrRegionTests(unittest.TestCase):

@@ -52,16 +52,18 @@ backend/
 **核心流程**:
 1. 接收图片上传（`options.ocr_mode`: `columnwise` 默认 / `wholepage` / `regions` legacy）
 2. 版面分析(可选AI增强；columnwise/regions 需要视觉 region 边界)
-3. OCR：`run_columnwise_ocr`（逐列旋转）/ `run_wholepage_ocr`（整页）/ `run_ocr`（legacy 分区）
-4. AI 聚合/校正
+3. OCR：`run_columnwise_ocr`（竖排优先 qwen-vl-ocr 列级，失败回退本地旋转 OCR）/ `run_wholepage_ocr`（整页）/ `run_ocr`（legacy 分区）
+4. AI 聚合/校正（语义优先归并，article_id 仅作视觉初分组参考）
 5. 文档生成（columnwise/wholepage 走 `compose_from_ai_articles`）
 6. 质量验证
 
-### ocr_engine.py - OCR引擎
+### ocr_engine.py / qwen_ocr.py - OCR引擎
 
-**职责**: 封装OCR识别功能
+**职责**: 封装 OCR 识别功能
 
-**使用引擎**: RapidOCR (基于ONNX Runtime) / PaddleOCR
+**使用引擎**:
+- 列级：`qwen-vl-ocr`（`COLUMNWISE_OCR_ENGINE=auto|qwen`，竖排原 crop 不旋转；禁止整页调用）
+- 回退：RapidOCR (ONNX) / PaddleOCR（`prepare_crop_for_ocr` 对竖排 90°CW）
 
 **核心功能**:
 - 文字区域检测与分区识别（`recognize`）
