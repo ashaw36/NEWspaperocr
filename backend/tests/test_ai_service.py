@@ -146,7 +146,9 @@ class AIServiceTests(unittest.TestCase):
         self.assertIn("標題文字", prompt)
         self.assertIn("正文文字", prompt)
         self.assertIn("保留繁体", prompt)
-        self.assertIn("禁止猜测填字", prompt)
+        self.assertIn("尽量根据上下文填最可能字", prompt)
+        self.assertIn("从正文主题推断", prompt)
+        self.assertIn("notes", prompt)
         self.assertIn("article_id 只是计算机视觉的【初步】分组参考", prompt)
         self.assertIn("语义连贯优先", prompt)
         self.assertIn("跨栏接续", prompt)
@@ -245,9 +247,27 @@ class AIServiceTests(unittest.TestCase):
         self.assertIn("禁止语义替换", prompt)
         self.assertIn("忠实度自检", prompt)
         self.assertIn("字形证据", prompt)
+        self.assertIn("填字策略", prompt)
         # Classic customer failure modes must be explicitly banned.
         self.assertIn("今本", prompt)
         self.assertIn("今天", prompt)
+
+    def test_enrich_layout_prompt_has_title_bbox_rules(self):
+        service = AIService.__new__(AIService)
+        service.vision_model = "deepseek-flash"
+        service.client = object()
+        service._vision_json = Mock(
+            return_value={
+                "layout_type": "vertical-columns",
+                "reading_direction": "vertical-rtl",
+                "regions": [],
+            }
+        )
+        service.enrich_layout("page.png", {"regions": []})
+        prompt = service._vision_json.call_args.args[1]
+        self.assertIn("thin tall strip", prompt)
+        self.assertIn("金華宴", prompt)
+        self.assertIn("標題：", prompt)
 
 
 if __name__ == "__main__":

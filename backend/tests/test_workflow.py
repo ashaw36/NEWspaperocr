@@ -139,6 +139,67 @@ class LayoutEngineTests(unittest.TestCase):
         self.assertEqual(1.0, regions[0]["bbox"]["width"])
         self.assertEqual(2, regions[0]["order"])
 
+    def test_title_hint_from_notes(self):
+        from layout_engine import title_hint_from_notes
+
+        self.assertEqual("金華宴", title_hint_from_notes("標題：金華宴"))
+        self.assertEqual(
+            "返鄉運動會之籌備", title_hint_from_notes("标题: 返鄉運動會之籌備")
+        )
+        self.assertEqual("", title_hint_from_notes("頭條續欄"))
+
+    def test_refine_title_bboxes_narrows_wide_title_box(self):
+        image = np.full((200, 200, 3), 255, dtype=np.uint8)
+        # Thin dark vertical strip (title-like).
+        image[:, 138:148] = 20
+        regions = [
+            {
+                "id": "t1",
+                "order": 1,
+                "label": "title",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.48, "y": 0.1, "width": 0.12, "height": 0.5},
+                "notes": "標題：金華宴",
+            },
+            {
+                "id": "b1",
+                "order": 2,
+                "label": "body",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.35, "y": 0.1, "width": 0.05, "height": 0.5},
+                "notes": "",
+            },
+        ]
+        refined = self.engine.refine_title_bboxes(regions, image)
+        title_box = refined[0]["bbox"]
+        # Wide title boxes are clamped toward one column pitch.
+        self.assertLessEqual(title_box["width"], 0.08)
+        self.assertIn("金華宴", refined[0]["notes"])
+
+    def test_title_ocr_score_prefers_hint_match(self):
+        wf = DocumentWorkflow.__new__(DocumentWorkflow)
+        self.assertTrue(
+            wf._title_ocr_looks_wrong(
+                "這是一段很長的正文內容連續叙述超过二十个汉字以上", "金華宴"
+            )
+        )
+        # Scattered char overlap in long body must still count as wrong.
+        self.assertTrue(
+            wf._title_ocr_looks_wrong(
+                "银晶與崑同大同小異只第一段原為下改為蔣委員長聲明我軍退出南京倉",
+                "六十年來之晶報",
+            )
+        )
+        self.assertFalse(wf._title_ocr_looks_wrong("金華宴", "金華宴"))
+        self.assertGreater(
+            wf._score_title_ocr("金華宴", "金華宴"),
+            wf._score_title_ocr(
+                "這是一段很長的正文內容連續叙述超过二十个汉字以上", "金華宴"
+            ),
+        )
+
     def test_ocr_quality_flags_empty_and_low_confidence(self):
         result = assess_quality("", 0.0, 0)
         self.assertEqual("needs_review", result["status"])

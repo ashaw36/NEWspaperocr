@@ -1,36 +1,24 @@
-"""誊录稿正文选择：优先 articles 拼接，乱码/低质量时回退 corrected_text。
+"""誊录稿正文选择：完整保留 OCR 原文，低置信处简单标注。
 
-视觉聚合常返回完整 ``articles``（title/subtitle/body），但 ``corrected_text``
-只含标题或 OCR 可靠片段。写 ``corrected.txt`` 时应走本模块，避免正文丢失。
+原则（客观、完整、简单）：
+- OCR 识别出什么就放什么（含〔待辨〕与低置信字），不因置信度低丢正文
+- 不对 articles 做 AI 补录优先；corrected_text 若丢正文则回退 OCR
+- 低置信区域前加一行注释，提醒读者该段可能不准
 """
 
 from __future__ import annotations
 
-import re
 from typing import Dict, List, Sequence
 
 from ai_service import UNCERTAIN_MARK
 
-# 〔待辨〕占「字形单元」比例超过此值 → 视为低质量，回退 corrected_text
-UNCERTAIN_RATIO_THRESHOLD = 0.30
-# articles 拼接结果短于 corrected_text 的此比例 → 回退
-SHORT_RATIO_THRESHOLD = 0.60
-# 非中文异常字符（假名等）占紧凑字符比例超过此值 → 回退
-ABNORMAL_RATIO_THRESHOLD = 0.08
-
-# 日文假名、半角假名等（民国报纸正文不应大量出现）
-_ABNORMAL_CHAR_RE = re.compile(
-    r"["
-    r"\u3040-\u309F"  # Hiragana
-    r"\u30A0-\u30FF"  # Katakana
-    r"\u31F0-\u31FF"  # Katakana Phonetic Extensions
-    r"\uFF65-\uFF9F"  # Halfwidth Katakana
-    r"]"
-)
+# 区域置信度低于此值 → 在段前加低置信标注
+LOW_CONFIDENCE_THRESHOLD = 0.50
+LOW_CONFIDENCE_NOTE = "【以下区域 OCR 置信度较低，可能存在识别误差】"
 
 
 def articles_to_transcript(articles: Sequence[Dict] | None) -> str:
-    """按 title → subtitle → body 拼接；篇与篇之间空行分隔。"""
+    """按 title → subtitle → body 拼接；篇与篇之间空行分隔（仅作兜底）。"""
     parts: List[str] = []
     for article in articles or []:
         if not isinstance(article, dict):
@@ -55,80 +43,123 @@ def articles_to_transcript(articles: Sequence[Dict] | None) -> str:
     return "\n\n".join(parts)
 
 
-def _compact(text: str) -> str:
-    return "".join(ch for ch in str(text or "") if not ch.isspace())
+def _region_order(region: Dict) -> int:
+    try:
+        return int(region.get("order") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
-def _uncertain_unit_ratio(text: str) -> float:
-    """〔待辨〕出现次数 / (其余紧凑字数 + 待辨次数)。"""
-    mark = UNCERTAIN_MARK
-    count = str(text or "").count(mark)
-    if count <= 0:
-        return 0.0
-    remainder = _compact(str(text or "").replace(mark, ""))
-    units = len(remainder) + count
-    return count / max(1, units)
+def _region_confidence(region: Dict) -> float:
+    try:
+        return float(region.get("confidence") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
 
 
-def _abnormal_char_ratio(text: str) -> float:
-    compact = _compact(text)
-    if not compact:
-        return 0.0
-    # 去掉〔待辨〕再计，避免标记本身干扰
-    cleaned = compact.replace(UNCERTAIN_MARK, "")
-    if not cleaned:
-        return 0.0
-    bad = len(_ABNORMAL_CHAR_RE.findall(cleaned))
-    return bad / max(1, len(cleaned))
+def _region_ocr_text(region: Dict) -> str:
+    return str(
+        region.get("raw_text") or region.get("final_region_text") or ""
+    ).strip()
 
 
-def transcript_quality_flags(joined: str, corrected_text: str = "") -> List[str]:
-    """返回低质量信号标签（空列表 = 可采纳 articles 拼接结果）。"""
-    flags: List[str] = []
-    joined = str(joined or "")
-    corrected = str(corrected_text or "")
-    if not joined.strip():
-        flags.append("empty_articles")
-        return flags
-
-    uncertain_ratio = _uncertain_unit_ratio(joined)
-    if uncertain_ratio > UNCERTAIN_RATIO_THRESHOLD:
-        flags.append(f"uncertain_ratio={uncertain_ratio:.2f}")
-
-    joined_len = len(_compact(joined))
-    corrected_len = len(_compact(corrected))
-    if corrected_len > 0 and joined_len < SHORT_RATIO_THRESHOLD * corrected_len:
-        flags.append(
-            f"shorter_than_corrected={joined_len}/{corrected_len}"
-        )
-
-    abnormal = _abnormal_char_ratio(joined)
-    if abnormal > ABNORMAL_RATIO_THRESHOLD:
-        flags.append(f"abnormal_chars={abnormal:.2f}")
-
-    return flags
+def regions_to_ocr_transcript(
+    regions: Sequence[Dict] | None,
+    *,
+    annotate_low_confidence: bool = True,
+    low_confidence_threshold: float = LOW_CONFIDENCE_THRESHOLD,
+) -> str:
+    """按 order 拼接各区域 OCR 原文；低置信区域前加标注行。"""
+    parts: List[str] = []
+    for region in sorted(regions or [], key=_region_order):
+        text = _region_ocr_text(region)
+        if not text:
+            continue
+        if (
+            annotate_low_confidence
+            and _region_confidence(region) < low_confidence_threshold
+        ):
+            parts.append(f"{LOW_CONFIDENCE_NOTE}\n{text}")
+        else:
+            parts.append(text)
+    return "\n\n".join(parts)
 
 
-def choose_transcript_text(page: Dict | None) -> str:
+def _han_compact(text: str) -> str:
+    return "".join(ch for ch in str(text or "") if "\u4e00" <= ch <= "\u9fff")
+
+
+def _title_missing_from_text(title: str, text: str) -> bool:
+    compact_title = _han_compact(title)
+    if not compact_title:
+        return False
+    compact_text = _han_compact(text)
+    overlap = sum(1 for ch in compact_title if ch in compact_text)
+    return overlap < max(2, (len(compact_title) + 1) // 2)
+
+
+def ensure_titles_in_transcript(text: str, articles: Sequence[Dict] | None) -> str:
+    """把聚合得到、但 OCR 直出稿里缺失的标题补进誊录稿开头。"""
+    base = str(text or "").strip()
+    missing: List[str] = []
+    seen = set()
+    for article in articles or []:
+        if not isinstance(article, dict):
+            continue
+        title = str(article.get("title") or "").strip()
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        if _title_missing_from_text(title, base):
+            missing.append(title)
+    if not missing:
+        return base
+    return "\n\n".join(missing + ([base] if base else []))
+
+
+def choose_transcript_text(
+    page: Dict | None,
+    ocr_page: Dict | None = None,
+) -> str:
     """为单页选择写入誊录稿的正文。
 
     优先级：
     1. 人工已改 → ``corrected_text``
-    2. ``articles`` 拼接（质量可接受）
-    3. ``corrected_text``
-    4. 空字符串
+    2. OCR 区域拼接（含低置信标注）——完整保留识别结果
+    3. 页级 ``raw_text``（OCR）
+    4. ``corrected_text``（无 OCR 时）
+    5. articles 拼接（最后兜底）
+    最后：把聚合得到但 OCR 稿缺失的标题补进正文，避免标题裁偏后整页丢题。
     """
     page = page or {}
+    ocr_page = ocr_page or {}
     corrected = str(page.get("corrected_text") or "")
+    # 人工修订：优先 corrected_text；否则用页级 raw_text（update_ocr_text 场景）
     if page.get("manually_edited"):
-        return corrected
+        return corrected or str(page.get("raw_text") or "").strip()
+    if ocr_page.get("manually_edited"):
+        return str(ocr_page.get("raw_text") or corrected or "").strip()
 
-    joined = articles_to_transcript(page.get("articles") or [])
-    if not joined.strip():
-        return corrected
+    articles = page.get("articles") or []
+    regions = page.get("regions") or ocr_page.get("regions") or []
+    ocr_from_regions = regions_to_ocr_transcript(regions)
+    ocr_page_raw = str(ocr_page.get("raw_text") or page.get("raw_text") or "").strip()
+    ocr_full = ocr_from_regions or ocr_page_raw
 
-    flags = transcript_quality_flags(joined, corrected)
-    if flags:
-        # 低质量：有 corrected_text 则回退；否则仍用拼接（总好过空白）
-        return corrected if corrected.strip() else joined
-    return joined
+    if ocr_full:
+        # 默认以 OCR 为准；若聚合稿明显更少〔待辨〕且篇幅未塌缩，则采用聚合稿。
+        ocr_out = ensure_titles_in_transcript(ocr_full, articles)
+        agg = corrected.strip()
+        if agg:
+            ocr_pending = ocr_out.count(UNCERTAIN_MARK)
+            agg_pending = agg.count(UNCERTAIN_MARK)
+            if agg_pending < ocr_pending and len(_han_compact(agg)) >= int(
+                0.55 * max(1, len(_han_compact(ocr_out)))
+            ):
+                return ensure_titles_in_transcript(agg, articles)
+        return ocr_out
+
+    if corrected.strip():
+        return ensure_titles_in_transcript(corrected, articles)
+
+    return articles_to_transcript(articles)

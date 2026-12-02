@@ -14,33 +14,38 @@ from typing import Dict, List
 from dotenv import load_dotenv
 
 # 忠实誊录「五条宪法」+ 禁改写规则。注入所有聚合/纠错/区域转写 prompt。
-# 目标：LLM 是忠实誊录员，不是编辑；宁可〔待辨〕，不可润色改写。
+# 目标：LLM 是忠实誊录员，不是编辑；不润色改写。〔待辨〕处尽量据上下文填最可能字并标低置信。
 UNCERTAIN_MARK = "〔待辨〕"
 
 FAITHFULNESS_CONSTITUTION = f"""
 【忠实誊录宪法——必须遵守，优先级高于通顺与美观】
-1. 原图/OCR 字形证据优先于语义推测；没有字形证据不得凭常识改字。
-2. 字形证据优先于语义推测：只有「字形证据 + 上下文」双重确证才可纠正 OCR 错字；宁可不改也不猜。
+1. 原图/OCR 字形证据优先于无依据编造；允许在「可能字形 + 上下文」双重线索下填入最可能的字。
+2. 纠错：有字形证据（或字形+上下文双重确证）才可改正 OCR 错字；无任何依据不得乱造。
 3. 忠实性优先于通顺性：禁止改写措辞、禁止语义替换、禁止润色、禁止为通顺而调整语序或分段。
-4. 真实不确定性优先于虚假确定性：无法可靠辨认的单字用「{UNCERTAIN_MARK}」；整行/整块缺失须在 warnings 单独说明，不得用单个「{UNCERTAIN_MARK}」吞掉整段。
+4. 〔待辨〕填字策略：输入中的「{UNCERTAIN_MARK}」或模糊残字，应尽量根据上下文语义与可能字形，填入最可能的字，正文中不要留空占位。把握不高时仍须填字，并在 corrections 记录（original="{UNCERTAIN_MARK}", corrected=所填字, reason=上下文低置信推断, confidence≤0.5），同时写入 warnings。仅在完全无上下文、无从推断时才保留「{UNCERTAIN_MARK}」。
 5. 双向核验不可省略：输出前须自检每段文字都能对应到输入区域文本，不得虚增、重复回插或跨文混接。
 
 【硬性禁止】
 - 禁止将历史措辞改成现代说法（例如「今本」→「今天」、「幾十年来」→「十幾年来」）。
-- 禁止改时间、数字、人名、地名、机构名、报刊名；禁止补字、删字。
+- 禁止无依据改时间、数字、人名、地名、机构名、报刊名。
 - 禁止整句替换或同义改写；原文不通顺、重复、有误也必须照录。
 - 全文使用繁体；保留异体字、旧字形、历史用语、原文标点与原文分段。
-- 旧约定「□」一律改为「{UNCERTAIN_MARK}」。
-- 禁止为减少「{UNCERTAIN_MARK}」而猜测或编造；看不清就保留「{UNCERTAIN_MARK}」。
+- 旧约定「□」一律先视为待辨位置，再按上述填字策略处理。
+- 禁止无上下文依据的胡乱编造。
+
+【标题】
+- 标题区 OCR 若为空、明显是邻栏正文、或与 layout notes 中的「標題：…」不符，应根据 notes 提示或正文主题补全标题。
+- 空标题文章须从正文语义推断合理标题（如正文讲小旅館则题「小旅館」）；确实看不出主题才允许空标题，并在 warnings 说明。
 
 【忠实度自检（输出 JSON 前逐条默查）】
 - 有没有改写/润色原文措辞？
-- 有没有补字或删字？
+- 有没有无依据乱造？
 - 有没有漏字、漏行、漏段？
-- 有没有改动数字/专名/时间？
+- 有没有无依据改动数字/专名/时间？
 - 有没有为通顺而调序或擅自分段？
-- 有没有无字形依据却填字？
-若任一项为「有」，必须改回忠实原文或标「{UNCERTAIN_MARK}」后再输出。
+- 有没有该填却仍留「{UNCERTAIN_MARK}」空白？
+- 有没有空标题却可从正文/notes 推断？
+若「无依据乱造 / 改写润色 / 无依据改专名」为「有」，必须改回；若「该填却留空 / 可推断却空标题」为「有」，必须补上后再输出。
 """.strip()
 
 
@@ -144,6 +149,14 @@ for continuous article columns. Allowed labels: masthead, title, subtitle, body,
 ignore. Allowed directions: vertical-rtl, horizontal-ltr. Return at most 24 regions. Include id, order, label,
 article_id, direction, bbox, confidence and notes for every region.
 
+CRITICAL vertical headline (label=title) bbox rules — common failure is shifting the box one column into body text:
+1. A vertical headline is a thin tall strip of large type: typically width 0.015–0.055 of the page, height/width ≥ 3.
+2. Place the title bbox ON the large headline glyphs themselves, NOT on the neighboring dense body column.
+3. In vertical-rtl pages the headline strip usually sits immediately to the RIGHT of its first body column (higher x).
+4. Do not widen a title box into adjacent columns; keep it tight around the headline characters (slight pad OK).
+5. Scan the WHOLE page and create a title region for EVERY visible headline, including short 2–4 char boxed titles and commemorative titles (examples often missed: 金華宴 / 小旅館 / 晶報六週紀念別刊 / 返鄉運動會之籌備). Missing a readable headline is a critical error.
+6. Put the readable headline wording into notes as「標題：…」so downstream can verify the crop.
+
 Computer-vision proposal for reference only:
 {json.dumps(layout, ensure_ascii=False)}
 
@@ -181,7 +194,7 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
 {FAITHFULNESS_CONSTITUTION}
 
 只使用区域转写中已有的文字；不得添加区域中不存在的内容。按 region order 与 article_id 拼栏。
-保留所有「{UNCERTAIN_MARK}」，不确定处列入 warnings，禁止猜测补全。
+对「{UNCERTAIN_MARK}」按宪法填字策略尽量填最可能字，并在 corrections/warnings 标低置信；禁止无据乱造。
 只返回 JSON，含 corrected_text、articles（id,title,text）、corrections（region_id,original,corrected,reason,confidence）、warnings。
 
 区域证据：
@@ -216,7 +229,7 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
 {FAITHFULNESS_CONSTITUTION}
 
 原图为最高依据，OCR 文本只是草稿。利用 region order、label、article_id 组织文章。
-仅在字形证据充分（或字形+上下文双重确证）时纠正错字；否则保留 OCR 原文或标「{UNCERTAIN_MARK}」。
+仅在字形证据充分（或字形+上下文双重确证）时纠正错字；「{UNCERTAIN_MARK}」按宪法尽量填字并标低置信。
 禁止现代化、禁止润色改写。只返回 JSON，含 corrected_text、articles（id, title, text）、
 corrections（region_id, original, corrected, reason, confidence）、warnings。
 
@@ -298,9 +311,11 @@ OCR 区域：
                 "direction": region.get("direction") or direction,
                 "text": region.get("raw_text") or region.get("final_region_text") or "",
                 "confidence": region.get("confidence", 0),
+                "notes": str(region.get("notes") or "")[:200],
             }
             for region in regions_with_ordered_text
             if (region.get("raw_text") or region.get("final_region_text") or "").strip()
+            or str(region.get("notes") or "").strip()
         ]
         total_chars = sum(len(item["text"]) for item in compact)
         if total_chars > 60000 and compact:
@@ -331,14 +346,14 @@ OCR 区域：
 
 任务（按优先级）：
 1. 按语义把区域文本聚合为完整文章，正确区分报头(masthead)/标题/副标题/正文/广告(advertisement)/启事；保留栏/段换行层次，不得把整页粘成一行。
-2. 纠错：仅纠正有字形证据支持的明显 OCR 错字；保留繁体、异体字、历史措辞、人名地名与原文标点；不可读处用「{UNCERTAIN_MARK}」。保留输入中已有的「{UNCERTAIN_MARK}」，禁止猜测填字。
-3. 定标题：从已分组文本中识别标题/副标题，不要凭空编造标题。
-4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；不得为通顺而调序或擅自分段。
+2. 纠错与填字：纠正有字形证据支持的明显 OCR 错字；对「{UNCERTAIN_MARK}」按宪法尽量根据上下文填最可能字，并在 corrections/warnings 标低置信；保留繁体、异体字、历史措辞、人名地名与原文标点；禁止无据乱造。
+3. 定标题：优先采用 label=title 区文本；若该区 OCR 像邻栏正文或为空，改用 notes 中「標題：…」或从正文主题推断（如小旅館、申報之停刊、返鄉運動會之籌備、金華宴、晶報六週紀念別刊）。不要无依据乱造标题；实在看不出才空标题并 warnings 说明。
+4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；标题单独成行写在对应正文前；不得为通顺而调序或擅自分段。
 
 只返回一个 JSON 对象：
 {{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"region_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
 
-已分区且已排序的区域文本：
+已分区且已排序的区域文本（含 notes 标题提示）：
 {json.dumps(regions, ensure_ascii=False)}"""
         if hint:
             prompt = f"{prompt}\n\n{hint}"
@@ -441,8 +456,8 @@ OCR 区域：
 
 任务（按优先级）：
 1. 跨栏/跨区域将文本块聚合为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留换行与栏位层次。
-2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；保留繁体、历史措辞与人名地名；不可读处用「{UNCERTAIN_MARK}」。保留输入中已有的「{UNCERTAIN_MARK}」，禁止猜测填字。
-3. 按报纸阅读顺序排列文章；禁止润色、禁止语义替换、禁止补删字。
+2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；对「{UNCERTAIN_MARK}」按宪法尽量填最可能字并标低置信；保留繁体、历史措辞与人名地名；禁止无据乱造。
+3. 定标题：空标题须从正文语义推断；按报纸阅读顺序排列文章；禁止润色、禁止语义替换。
 
 只返回一个 JSON 对象：
 {{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"block_id":1,"original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}

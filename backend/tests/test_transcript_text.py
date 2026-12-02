@@ -1,4 +1,4 @@
-"""誊录稿正文选择：articles 优先 + 乱码兜底。"""
+"""誊录稿正文选择：完整 OCR + 低置信标注。"""
 
 import tempfile
 import unittest
@@ -7,9 +7,10 @@ from pathlib import Path
 from ai_service import UNCERTAIN_MARK
 from task_store import TaskStore
 from transcript_text import (
+    LOW_CONFIDENCE_NOTE,
     articles_to_transcript,
     choose_transcript_text,
-    transcript_quality_flags,
+    regions_to_ocr_transcript,
 )
 from workflow import DocumentWorkflow
 
@@ -45,24 +46,85 @@ class ArticlesToTranscriptTests(unittest.TestCase):
         self.assertEqual("", articles_to_transcript(None))
 
 
+class RegionsToOcrTranscriptTests(unittest.TestCase):
+    def test_keeps_uncertain_marks_and_annotates_low_confidence(self):
+        text = regions_to_ocr_transcript(
+            [
+                {
+                    "order": 1,
+                    "raw_text": f"甲{UNCERTAIN_MARK}乙",
+                    "confidence": 0.9,
+                },
+                {
+                    "order": 2,
+                    "raw_text": "低置信正文一整段",
+                    "confidence": 0.3,
+                },
+            ]
+        )
+        self.assertIn(f"甲{UNCERTAIN_MARK}乙", text)
+        self.assertIn(LOW_CONFIDENCE_NOTE, text)
+        self.assertIn("低置信正文一整段", text)
+        # 标注在低置信段之前
+        note_pos = text.index(LOW_CONFIDENCE_NOTE)
+        body_pos = text.index("低置信正文一整段")
+        self.assertLess(note_pos, body_pos)
+
+    def test_skips_empty_regions(self):
+        text = regions_to_ocr_transcript(
+            [
+                {"order": 1, "raw_text": "", "confidence": 0.1},
+                {"order": 2, "final_region_text": "有字", "confidence": 0.9},
+            ]
+        )
+        self.assertEqual("有字", text)
+        self.assertNotIn(LOW_CONFIDENCE_NOTE, text)
+
+
 class ChooseTranscriptTextTests(unittest.TestCase):
-    def test_prefers_articles_over_short_corrected_text(self):
+    def test_injects_missing_article_titles_into_ocr_transcript(self):
+        """OCR 正文保留，同时补上聚合得到但 OCR 稿缺失的标题。"""
         page = {
-            "corrected_text": "科學與建國\n讀者園地",
+            "corrected_text": "",
             "articles": [
                 {
-                    "title": "科學與建國",
-                    "body": "所謂進步的精神，便是科學的精神。" * 3,
+                    "title": "金華宴",
+                    "body": "宴席正文",
                 },
-                {"title": "讀者園地", "body": "歡迎大家來投稿。" * 3},
             ],
         }
-        chosen = choose_transcript_text(page)
+        ocr_page = {
+            "raw_text": "所謂進步的精神，便是科學的精神。",
+            "regions": [
+                {
+                    "order": 1,
+                    "raw_text": "所謂進步的精神，便是科學的精神。",
+                    "confidence": 0.85,
+                },
+            ],
+        }
+        chosen = choose_transcript_text(page, ocr_page=ocr_page)
+        self.assertIn("金華宴", chosen)
         self.assertIn("所謂進步的精神", chosen)
-        self.assertIn("歡迎大家來投稿", chosen)
-        self.assertGreater(len(chosen), len(page["corrected_text"]))
+        self.assertLess(chosen.index("金華宴"), chosen.index("所謂進步的精神"))
 
-    def test_fallback_when_no_articles(self):
+    def test_keeps_uncertain_from_ocr(self):
+        page = {"corrected_text": "乾净标题", "articles": []}
+        ocr_page = {
+            "regions": [
+                {
+                    "order": 1,
+                    "raw_text": f"甲{UNCERTAIN_MARK}丙丁戊",
+                    "confidence": 0.4,
+                }
+            ]
+        }
+        chosen = choose_transcript_text(page, ocr_page=ocr_page)
+        self.assertIn(UNCERTAIN_MARK, chosen)
+        self.assertIn(LOW_CONFIDENCE_NOTE, chosen)
+        self.assertIn("甲", chosen)
+
+    def test_fallback_when_no_ocr(self):
         page = {"corrected_text": "僅有保守全文", "articles": []}
         self.assertEqual("僅有保守全文", choose_transcript_text(page))
 
@@ -72,52 +134,20 @@ class ChooseTranscriptTextTests(unittest.TestCase):
             "corrected_text": "人工定稿",
             "articles": [{"title": "題", "body": "模型正文很长很长很长"}],
         }
-        self.assertEqual("人工定稿", choose_transcript_text(page))
-
-    def test_fallback_when_uncertain_ratio_too_high(self):
-        mark = UNCERTAIN_MARK
-        # 4 个待辨 + 2 个实字 → 待辨单元占比 4/6 > 30%
-        joined_body = f"{mark}{mark}甲{mark}{mark}乙"
-        page = {
-            "corrected_text": "可靠的保守誊录正文内容足够长",
-            "articles": [{"title": "題", "body": joined_body}],
+        ocr_page = {
+            "regions": [{"order": 1, "raw_text": "OCR原文", "confidence": 0.9}]
         }
-        flags = transcript_quality_flags(
-            articles_to_transcript(page["articles"]), page["corrected_text"]
-        )
-        self.assertTrue(any(f.startswith("uncertain_ratio=") for f in flags))
-        self.assertEqual(page["corrected_text"], choose_transcript_text(page))
+        self.assertEqual("人工定稿", choose_transcript_text(page, ocr_page=ocr_page))
 
-    def test_fallback_when_articles_much_shorter(self):
+    def test_articles_only_as_last_resort(self):
         page = {
-            "corrected_text": "这是一段相当完整的保守誊录正文，包含足够多的汉字用于长度比较。",
-            "articles": [{"title": "短", "body": "短"}],
+            "corrected_text": "",
+            "articles": [{"title": "題", "body": "兜底正文"}],
         }
-        flags = transcript_quality_flags(
-            articles_to_transcript(page["articles"]), page["corrected_text"]
-        )
-        self.assertTrue(any(f.startswith("shorter_than_corrected=") for f in flags))
-        self.assertEqual(page["corrected_text"], choose_transcript_text(page))
+        self.assertEqual("題\n兜底正文", choose_transcript_text(page))
 
-    def test_fallback_when_abnormal_kana_heavy(self):
-        # 假名占比过高 → 乱码信号
-        page = {
-            "corrected_text": "這是正常的中文保守誊录正文一段。",
-            "articles": [
-                {
-                    "title": "亂",
-                    "body": "ノへT向アカサタナハマヤラワ證辨ノへアカサ",
-                }
-            ],
-        }
-        flags = transcript_quality_flags(
-            articles_to_transcript(page["articles"]), page["corrected_text"]
-        )
-        self.assertTrue(any(f.startswith("abnormal_chars=") for f in flags))
-        self.assertEqual(page["corrected_text"], choose_transcript_text(page))
-
-    def test_page6_style_three_articles_not_titles_only(self):
-        """复现第6页：corrected_text 仅标题，articles 有三篇正文。"""
+    def test_page6_style_ocr_body_not_titles_only(self):
+        """复现第6页：corrected 仅标题时，OCR regions 仍输出完整正文。"""
         page = {
             "corrected_text": (
                 f"{UNCERTAIN_MARK}6{UNCERTAIN_MARK}\n科學與建國\n"
@@ -128,24 +158,40 @@ class ChooseTranscriptTextTests(unittest.TestCase):
                     "title": "科學與建國",
                     "body": "所謂進步的精神，便是科學的精神。" * 10,
                 },
-                {
-                    "title": "北京人化石被日人掘去",
-                    "body": "平電世界聞名之北京人化石已失蹤。" * 5,
-                },
-                {
-                    "title": "讀者園地",
-                    "body": "我們這個週刊，決不是幾個人的刊物。" * 8,
-                },
             ],
         }
-        chosen = choose_transcript_text(page)
+        ocr_page = {
+            "regions": [
+                {
+                    "order": 1,
+                    "raw_text": "科學與建國",
+                    "confidence": 0.9,
+                },
+                {
+                    "order": 2,
+                    "raw_text": "所謂進步的精神，便是科學的精神。" * 10,
+                    "confidence": 0.8,
+                },
+                {
+                    "order": 3,
+                    "raw_text": "平電世界聞名之北京人化石已失蹤。" * 5,
+                    "confidence": 0.75,
+                },
+                {
+                    "order": 4,
+                    "raw_text": "我們這個週刊，決不是幾個人的刊物。" * 8,
+                    "confidence": 0.7,
+                },
+            ]
+        }
+        chosen = choose_transcript_text(page, ocr_page=ocr_page)
         self.assertIn("所謂進步的精神", chosen)
         self.assertIn("北京人化石已失蹤", chosen)
         self.assertIn("決不是幾個人的刊物", chosen)
 
 
-class SaveCorrectedUsesArticlesTests(unittest.TestCase):
-    def test_corrected_txt_uses_articles_body(self):
+class SaveCorrectedUsesOcrTests(unittest.TestCase):
+    def test_corrected_txt_uses_ocr_regions_not_articles_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = TaskStore(Path(tmp))
             task = store.create("demo.pdf", {"dpi": 72, "max_pages": 1})
@@ -153,7 +199,22 @@ class SaveCorrectedUsesArticlesTests(unittest.TestCase):
             workflow = DocumentWorkflow(store, ocr=None, ai=None)
             raw = {
                 "pages": [
-                    {"page_number": 1, "raw_text": "raw"},
+                    {
+                        "page_number": 1,
+                        "raw_text": "標題\n完整OCR正文",
+                        "regions": [
+                            {
+                                "order": 1,
+                                "raw_text": "標題",
+                                "confidence": 0.9,
+                            },
+                            {
+                                "order": 2,
+                                "raw_text": "完整OCR正文",
+                                "confidence": 0.35,
+                            },
+                        ],
+                    },
                 ]
             }
             pages = [
@@ -161,15 +222,17 @@ class SaveCorrectedUsesArticlesTests(unittest.TestCase):
                     "page_number": 1,
                     "corrected_text": "僅標題",
                     "articles": [
-                        {"title": "科學與建國", "body": "完整正文內容在此。"},
+                        {"title": "科學與建國", "body": "AI补录正文不应优先。"},
                     ],
                 }
             ]
             saved = workflow._save_corrected_result(tid, pages, raw)
-            self.assertIn("完整正文內容在此", saved["full_text"])
+            self.assertIn("完整OCR正文", saved["full_text"])
+            self.assertIn(LOW_CONFIDENCE_NOTE, saved["full_text"])
+            self.assertNotIn("AI补录正文不应优先", saved["full_text"])
             txt = (store.task_dir(tid) / "corrected.txt").read_text(encoding="utf-8")
-            self.assertIn("完整正文內容在此", txt)
-            self.assertIn("科學與建國", txt)
+            self.assertIn("完整OCR正文", txt)
+            self.assertIn("標題", txt)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from coverage import build_region_index, check_coverage, mark_transcribed
 from failure_gate import evaluate_region
 from glyph_arbiter import GlyphArbiter, majority_vote
 from image_io import read_image, write_image
-from layout_engine import LayoutEngine
+from layout_engine import LayoutEngine, title_hint_from_notes
 from ocr_engine import OCREngine, assess_quality, prepare_crop_for_ocr
 from pdf_processor import PDFProcessor
 from qwen_ocr import QwenColumnOCR, columnwise_qwen_enabled
@@ -33,6 +33,7 @@ AGGREGATE_MAX_ATTEMPTS = 3
 AGGREGATE_RETRY_HINT = (
     "上次聚合质量不佳，请更严格按列从右到左、栏内从上到下排序，"
     "标题应为完整短语，避免截取以「之」「、」「，」等结尾的悬空片段，"
+    "空标题须从正文/notes 推断补上；〔待辨〕尽量据上下文填最可能字并标低置信；"
     "正文应连贯成段而非单字碎片。"
 )
 
@@ -127,6 +128,9 @@ class DocumentWorkflow:
                         enriched = self.ai.enrich_layout(page["path"], proposal)
                         enriched["regions"] = self.layout.normalize_regions(
                             enriched.get("regions", proposal["regions"])
+                        )
+                        enriched["regions"] = self.layout.refine_title_bboxes(
+                            enriched["regions"], image
                         )
                         proposal = enriched
                         proposal["source"] = "ai+computer-vision"
@@ -980,50 +984,49 @@ class DocumentWorkflow:
 
         竖排优先 qwen-vl-ocr 列级转写（不旋转原 crop）；失败或未启用时回退本地引擎
         （prepare_crop_for_ocr 旋转 + RapidOCR/PaddleOCR），可选多引擎交叉与字形仲裁。
+        标题区若裁偏到邻栏正文，会按 notes/几何做有限次右移重裁自检。
         """
         arbiter = GlyphArbiter(self.ai) if getattr(self, "ai", None) else None
         prefer_qwen = columnwise_qwen_enabled(page_direction)
         qwen = self._get_qwen_ocr() if prefer_qwen else None
+        column_pitch = self._estimate_column_pitch(layout_regions)
         mapped: List[Dict] = []
         for index, region in enumerate(
             sorted(layout_regions, key=lambda item: int(item.get("order") or 0)), 1
         ):
             region_id = str(region.get("id") or f"r{index}")
             direction = region.get("direction") or page_direction
-            crop, pixel_box = self._crop(image, region["bbox"])
+            label = region.get("label") or "body"
+            notes = str(region.get("notes") or "")
+            title_hint = title_hint_from_notes(notes)
+            bbox = dict(region.get("bbox") or {})
+            pad_ratio = 0.012 if label in {"title", "subtitle"} else 0.003
+            crop, pixel_box = self._crop(image, bbox, pad_ratio=pad_ratio)
+            (
+                crop,
+                pixel_box,
+                bbox,
+                recognition,
+                used_qwen,
+                prepared,
+                qwen_error,
+            ) = self._recognize_region_crop(
+                image=image,
+                crop=crop,
+                pixel_box=pixel_box,
+                bbox=bbox,
+                direction=direction,
+                label=label,
+                title_hint=title_hint,
+                column_pitch=column_pitch,
+                pad_ratio=pad_ratio,
+                qwen=qwen,
+                prefer_qwen=prefer_qwen,
+            )
             crop_path = crops_dir / f"p{page_number:03d}_{region_id}.png"
             write_image(crop_path, crop)
             ink_ratio = self._ink_ratio(crop)
             has_ink = ink_ratio >= 0.004
-            label = region.get("label") or "body"
-
-            recognition: Dict = {}
-            prepared = None
-            used_qwen = False
-            qwen_error: str | None = None
-            region_prefer_qwen = prefer_qwen and columnwise_qwen_enabled(direction)
-
-            if qwen is not None and region_prefer_qwen:
-                try:
-                    recognition = qwen.recognize_crop(crop, direction=direction)
-                    used_qwen = bool(str(recognition.get("full_text") or "").strip())
-                    if not used_qwen and has_ink:
-                        qwen_error = "qwen returned empty on inky crop"
-                        used_qwen = False
-                except Exception as error:
-                    qwen_error = str(error)
-                    used_qwen = False
-                    recognition = {}
-
-            if not used_qwen:
-                prepared = prepare_crop_for_ocr(crop, direction)
-                if hasattr(self.ocr, "recognize_consensus"):
-                    recognition = self.ocr.recognize_consensus(prepared, direction)
-                else:
-                    recognition = self.ocr.recognize(prepared, direction)
-                if qwen_error:
-                    recognition = dict(recognition)
-                    recognition["qwen_fallback_reason"] = qwen_error
 
             # qwen 未旋转：页坐标直接平移；本地竖排仍需撤销 90°CW。
             map_direction = "horizontal-ltr" if used_qwen else direction
@@ -1034,6 +1037,24 @@ class DocumentWorkflow:
                 block["region_id"] = region_id
                 block["region_reading_order"] = reading_index
             text = recognition.get("full_text") or ""
+            # 标题裁仍偏时：用 layout notes 中的標題提示兜底，避免标题整段丢失。
+            if (
+                label in {"title", "subtitle"}
+                and title_hint
+                and self._title_ocr_looks_wrong(text, title_hint)
+            ):
+                text = title_hint
+                recognition = dict(recognition)
+                recognition["full_text"] = title_hint
+                recognition["title_hint_fallback"] = True
+                page_blocks = [
+                    {
+                        "text": title_hint,
+                        "confidence": 0.35,
+                        "region_id": region_id,
+                        "region_reading_order": 1,
+                    }
+                ]
             conflicts = list(recognition.get("conflicts") or [])
             arbitrations: List[Dict] = []
             if (
@@ -1089,6 +1110,11 @@ class DocumentWorkflow:
                         f"区域 {region_id}(label={label}) 裁切无墨迹，确认为空区"
                     )
             quality = dict(recognition.get("quality") or {})
+            if recognition.get("title_hint_fallback"):
+                flags = list(quality.get("flags") or [])
+                if "title-hint-fallback" not in flags:
+                    flags.append("title-hint-fallback")
+                quality["flags"] = flags
             if gate.get("segment_failed"):
                 flags = list(quality.get("flags") or [])
                 if "segment-failed" not in flags:
@@ -1113,7 +1139,7 @@ class DocumentWorkflow:
                     "label": label,
                     "article_id": region.get("article_id") or f"article-{region_id}",
                     "direction": direction,
-                    "bbox": region.get("bbox"),
+                    "bbox": bbox,
                     "pixel_bbox": pixel_box,
                     "raw_text": text,
                     "final_region_text": text,
@@ -1135,6 +1161,12 @@ class DocumentWorkflow:
                     "has_ink": has_ink,
                     "ink_ratio": round(ink_ratio, 5),
                     "empty_reason": empty_reason,
+                    "notes": notes,
+                    "title_hint": title_hint,
+                    "title_bbox_rescued": bool(
+                        recognition.get("title_bbox_rescued")
+                        or recognition.get("title_hint_fallback")
+                    ),
                     "failure_gate": {
                         "segment_failed": gate.get("segment_failed"),
                         "ocr_failed": gate.get("ocr_failed"),
@@ -1147,6 +1179,174 @@ class DocumentWorkflow:
                 }
             )
         return mapped
+
+    @staticmethod
+    def _estimate_column_pitch(layout_regions: List[Dict]) -> float:
+        widths = [
+            float((r.get("bbox") or {}).get("width") or 0)
+            for r in layout_regions
+            if (r.get("label") or "body") == "body"
+            and float((r.get("bbox") or {}).get("width") or 0) > 0
+        ]
+        if not widths:
+            return 0.044
+        widths.sort()
+        return max(0.02, min(0.08, widths[len(widths) // 2]))
+
+    @staticmethod
+    def _compact_han(text: str) -> str:
+        return "".join(ch for ch in str(text or "") if "\u4e00" <= ch <= "\u9fff")
+
+    def _title_ocr_looks_wrong(self, text: str, title_hint: str = "") -> bool:
+        compact = self._compact_han(text)
+        if not compact:
+            return True
+        hint = self._compact_han(title_hint)
+        if hint:
+            # Exact / near-exact headline match.
+            if hint in compact or compact in hint:
+                return len(compact) > len(hint) + 8
+            # Long OCR on a title crop is almost always neighboring body bleed.
+            if len(compact) > max(14, len(hint) + 6):
+                return True
+            overlap = sum(1 for ch in hint if ch in compact)
+            if overlap >= max(2, (len(hint) + 1) // 2):
+                return False
+            return True
+        # No hint: titles are usually short phrases.
+        return len(compact) > 22
+
+    def _score_title_ocr(self, text: str, title_hint: str = "") -> float:
+        compact = self._compact_han(text)
+        if not compact:
+            return -2.0
+        score = 0.0
+        length = len(compact)
+        if 2 <= length <= 18:
+            score += 1.5
+        elif length <= 25:
+            score += 0.4
+        else:
+            score -= min(2.0, (length - 25) * 0.08)
+        hint = self._compact_han(title_hint)
+        if hint:
+            overlap = sum(1 for ch in hint if ch in compact)
+            score += overlap * 0.55
+            if compact == hint or hint in compact or compact in hint:
+                score += 1.5
+        return score
+
+    def _recognize_region_crop(
+        self,
+        *,
+        image,
+        crop,
+        pixel_box: Dict,
+        bbox: Dict,
+        direction: str,
+        label: str,
+        title_hint: str,
+        column_pitch: float,
+        pad_ratio: float,
+        qwen,
+        prefer_qwen: bool,
+    ):
+        """OCR one crop; for titles, search nearby bboxes if result looks like body."""
+        recognition, used_qwen, prepared, qwen_error = self._ocr_single_crop(
+            crop, direction, qwen, prefer_qwen
+        )
+        text = recognition.get("full_text") or ""
+        best = (
+            crop,
+            pixel_box,
+            bbox,
+            recognition,
+            used_qwen,
+            prepared,
+            qwen_error,
+            self._score_title_ocr(text, title_hint),
+        )
+        if label not in {"title", "subtitle"}:
+            return best[:7]
+        if not self._title_ocr_looks_wrong(text, title_hint) and best[7] >= 1.0:
+            return best[:7]
+
+        # Limited horizontal re-crop search (prefer rightward — common offset).
+        deltas = (
+            column_pitch,
+            0.5 * column_pitch,
+            1.5 * column_pitch,
+            -0.5 * column_pitch,
+            2.0 * column_pitch,
+        )
+        for delta in deltas:
+            candidate_bbox = LayoutEngine._clamp_bbox(
+                {
+                    "x": float(bbox["x"]) + delta,
+                    "y": float(bbox["y"]),
+                    "width": min(float(bbox["width"]), column_pitch * 1.2),
+                    "height": float(bbox["height"]),
+                }
+            )
+            try:
+                cand_crop, cand_box = self._crop(
+                    image, candidate_bbox, pad_ratio=pad_ratio
+                )
+            except ValueError:
+                continue
+            cand_rec, cand_qwen, cand_prep, cand_err = self._ocr_single_crop(
+                cand_crop, direction, qwen, prefer_qwen
+            )
+            cand_text = cand_rec.get("full_text") or ""
+            cand_score = self._score_title_ocr(cand_text, title_hint)
+            # Prefer rightward when close.
+            if cand_score > best[7] + (0.15 if delta > 0 else 0.35):
+                cand_rec = dict(cand_rec)
+                cand_rec["title_bbox_rescued"] = True
+                best = (
+                    cand_crop,
+                    cand_box,
+                    candidate_bbox,
+                    cand_rec,
+                    cand_qwen,
+                    cand_prep,
+                    cand_err,
+                    cand_score,
+                )
+                if cand_score >= 2.5 or (
+                    title_hint
+                    and not self._title_ocr_looks_wrong(cand_text, title_hint)
+                ):
+                    break
+        return best[:7]
+
+    def _ocr_single_crop(self, crop, direction: str, qwen, prefer_qwen: bool):
+        recognition: Dict = {}
+        prepared = None
+        used_qwen = False
+        qwen_error: str | None = None
+        region_prefer_qwen = prefer_qwen and columnwise_qwen_enabled(direction)
+        if qwen is not None and region_prefer_qwen:
+            try:
+                recognition = qwen.recognize_crop(crop, direction=direction)
+                used_qwen = bool(str(recognition.get("full_text") or "").strip())
+                if not used_qwen and self._ink_ratio(crop) >= 0.004:
+                    qwen_error = "qwen returned empty on inky crop"
+                    used_qwen = False
+            except Exception as error:
+                qwen_error = str(error)
+                used_qwen = False
+                recognition = {}
+        if not used_qwen:
+            prepared = prepare_crop_for_ocr(crop, direction)
+            if hasattr(self.ocr, "recognize_consensus"):
+                recognition = self.ocr.recognize_consensus(prepared, direction)
+            else:
+                recognition = self.ocr.recognize(prepared, direction)
+            if qwen_error:
+                recognition = dict(recognition)
+                recognition["qwen_fallback_reason"] = qwen_error
+        return recognition, used_qwen, prepared, qwen_error
 
     @staticmethod
     def _ink_ratio(image) -> float:
@@ -1813,13 +2013,13 @@ class DocumentWorkflow:
     def answer(self, task_id: str, question: str) -> Dict:
         return self.ai.answer(self.document_text(task_id), question)
 
-    def _crop(self, image, bbox: Dict):
+    def _crop(self, image, bbox: Dict, pad_ratio: float = 0.003):
         height, width = image.shape[:2]
         x1, y1 = int(bbox["x"] * width), int(bbox["y"] * height)
         x2, y2 = int((bbox["x"] + bbox["width"]) * width), int(
             (bbox["y"] + bbox["height"]) * height
         )
-        pad = max(2, int(min(width, height) * 0.003))
+        pad = max(2, int(min(width, height) * max(0.0, float(pad_ratio))))
         x1, y1, x2, y2 = (
             max(0, x1 - pad),
             max(0, y1 - pad),
@@ -1910,6 +2110,7 @@ class DocumentWorkflow:
             task=task,
             reocr_region=None,
         )
+        result = self._enrich_articles_with_title_hints(result, mapped_regions)
         report = result.get("collation_report")
         if report:
             paths = write_collation_report(
@@ -1930,6 +2131,80 @@ class DocumentWorkflow:
                         ),
                     }
                 )
+        return result
+
+    @staticmethod
+    def _enrich_articles_with_title_hints(
+        aggregated: Dict, regions: List[Dict]
+    ) -> Dict:
+        """用 layout notes / title_hint 补空标题，并把未入篇的标题提示挂成独立短篇。"""
+        result = dict(aggregated or {})
+        articles = [dict(a) for a in (result.get("articles") or []) if isinstance(a, dict)]
+        hints: List[str] = []
+        for region in regions or []:
+            if (region.get("label") or "") not in {"title", "subtitle"}:
+                continue
+            hint = str(
+                region.get("title_hint")
+                or title_hint_from_notes(region.get("notes") or "")
+            ).strip()
+            text = str(
+                region.get("raw_text") or region.get("final_region_text") or ""
+            ).strip()
+            # Prefer OCR title when it looks like a short headline.
+            candidate = text if 1 < len(DocumentWorkflow._compact_han(text)) <= 18 else ""
+            title = candidate or hint
+            if title:
+                hints.append(title)
+
+        used = set()
+        for article in articles:
+            title = str(article.get("title") or "").strip()
+            if title:
+                used.add(title)
+                continue
+            body = str(article.get("body") or "")
+            body_han = DocumentWorkflow._compact_han(body)
+            for hint in hints:
+                if hint in used:
+                    continue
+                hint_han = DocumentWorkflow._compact_han(hint)
+                # Prefer hints whose characters already appear in the body.
+                overlap = sum(1 for ch in hint_han if ch in body_han) if hint_han else 0
+                if overlap >= max(1, min(2, len(hint_han))):
+                    article["title"] = hint
+                    used.add(hint)
+                    warnings = list(result.get("warnings") or [])
+                    warnings.append(f"空标题已由 layout notes 补为「{hint}」（低置信）")
+                    result["warnings"] = warnings
+                    break
+
+        for hint in hints:
+            if hint in used:
+                continue
+            # Skip fragments that are already covered by a longer/ shorter kept title.
+            if any(
+                hint in other or other in hint
+                for other in used
+                if other and hint != other
+            ):
+                continue
+            # Title region recognized but not attached to any article yet.
+            articles.append(
+                {
+                    "id": f"title-hint-{len(articles)+1}",
+                    "title": hint,
+                    "subtitle": "",
+                    "body": "",
+                    "direction": "vertical-rtl",
+                }
+            )
+            used.add(hint)
+            warnings = list(result.get("warnings") or [])
+            warnings.append(f"标题「{hint}」已从 layout notes/OCR 保留（暂无对应正文）")
+            result["warnings"] = warnings
+
+        result["articles"] = articles
         return result
 
     def _vision_reocr_region(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Dict, List, Sequence, Tuple
 
@@ -9,6 +10,11 @@ import cv2
 import numpy as np
 
 Box = Tuple[int, int, int, int]
+
+_TITLE_HINT_RE = re.compile(
+    r"(?:標題|标题|headline)\s*[：:]\s*([^\n，,；;（(]{1,40})",
+    re.IGNORECASE,
+)
 
 
 class LayoutEngine:
@@ -107,6 +113,137 @@ class LayoutEngine:
                 }
             )
         return sorted(normalized, key=lambda region: region["order"])
+
+    def refine_title_bboxes(
+        self, regions: Sequence[Dict], image: np.ndarray | None = None
+    ) -> List[Dict]:
+        """Snap vertical title boxes onto thin strips; prefer rightward correction.
+
+        Vision layout often shifts title bboxes one column left into dense body text.
+        Expand slightly, then if the box looks body-wide, try shifting toward a
+        thinner neighboring ink strip (usually +1 column pitch).
+        """
+        refined = [dict(region) for region in regions]
+        if not refined:
+            return refined
+
+        body_widths = [
+            float(r["bbox"]["width"])
+            for r in refined
+            if r.get("label") == "body" and float(r["bbox"].get("width") or 0) > 0
+        ]
+        pitch = float(np.median(body_widths)) if body_widths else 0.044
+        pitch = max(0.02, min(0.08, pitch))
+
+        gray = None
+        if image is not None and getattr(image, "size", 0):
+            if image.ndim == 3:
+                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = image
+
+        for region in refined:
+            if region.get("label") not in {"title", "subtitle"}:
+                continue
+            bbox = dict(region["bbox"])
+            # Slight horizontal pad so large headline glyphs are not clipped.
+            pad_x = min(0.012, max(0.004, bbox["width"] * 0.35))
+            pad_y = min(0.02, max(0.004, bbox["height"] * 0.04))
+            expanded = self._clamp_bbox(
+                {
+                    "x": bbox["x"] - pad_x,
+                    "y": bbox["y"] - pad_y,
+                    "width": bbox["width"] + 2 * pad_x,
+                    "height": bbox["height"] + 2 * pad_y,
+                }
+            )
+            best = expanded
+            best_score = self._title_strip_score(expanded, gray, pitch)
+            # Prefer rightward shifts (titles commonly sit at higher x than the
+            # mis-placed box that landed on the body column).
+            for delta in (pitch, 0.5 * pitch, 1.5 * pitch, -0.5 * pitch):
+                candidate = self._clamp_bbox(
+                    {
+                        "x": expanded["x"] + delta,
+                        "y": expanded["y"],
+                        "width": min(expanded["width"], pitch * 1.15),
+                        "height": expanded["height"],
+                    }
+                )
+                score = self._title_strip_score(candidate, gray, pitch)
+                # Rightward bias when scores are close.
+                if score > best_score + (0.02 if delta > 0 else 0.08):
+                    best = candidate
+                    best_score = score
+            # Keep titles narrow relative to body columns.
+            if best["width"] > pitch * 1.35:
+                best = self._clamp_bbox(
+                    {
+                        "x": best["x"] + max(0.0, best["width"] - pitch) * 0.5,
+                        "y": best["y"],
+                        "width": pitch,
+                        "height": best["height"],
+                    }
+                )
+            region["bbox"] = best
+            hint = title_hint_from_notes(region.get("notes") or "")
+            if hint and "標題：" not in (region.get("notes") or ""):
+                region["notes"] = f"標題：{hint}"
+        return refined
+
+    @staticmethod
+    def _clamp_bbox(bbox: Dict) -> Dict:
+        x = min(max(float(bbox.get("x", 0)), 0.0), 0.998)
+        y = min(max(float(bbox.get("y", 0)), 0.0), 0.998)
+        w = min(max(float(bbox.get("width", 0.002)), 0.002), 1.0 - x)
+        h = min(max(float(bbox.get("height", 0.002)), 0.002), 1.0 - y)
+        return {"x": x, "y": y, "width": w, "height": h}
+
+    @staticmethod
+    def _title_strip_score(
+        bbox: Dict, gray: np.ndarray | None, pitch: float
+    ) -> float:
+        """Higher = more title-like (narrow strip with continuous vertical ink)."""
+        width = float(bbox["width"])
+        height = float(bbox["height"])
+        aspect = height / max(width, 1e-6)
+        score = 0.0
+        # Prefer thin tall boxes near one column pitch.
+        score += max(0.0, 1.2 - abs(width - pitch) / max(pitch, 1e-6))
+        if aspect >= 3.0:
+            score += 0.8
+        elif aspect >= 2.0:
+            score += 0.4
+        if width > pitch * 1.8:
+            score -= 1.0
+        if gray is None or gray.size == 0:
+            return score
+        h, w = gray.shape[:2]
+        x1 = int(bbox["x"] * w)
+        y1 = int(bbox["y"] * h)
+        x2 = int((bbox["x"] + bbox["width"]) * w)
+        y2 = int((bbox["y"] + bbox["height"]) * h)
+        if x2 <= x1 or y2 <= y1:
+            return score - 1.0
+        roi = gray[y1:y2, x1:x2]
+        if roi.size == 0:
+            return score - 1.0
+        ink = roi < 180
+        ink_ratio = float(np.mean(ink))
+        # Titles have moderate ink; empty or full-bleed body blocks score lower.
+        if 0.02 <= ink_ratio <= 0.35:
+            score += 0.6
+        elif ink_ratio < 0.008:
+            score -= 0.8
+        elif ink_ratio > 0.45:
+            score -= 0.5
+        # Columnarity: vertical projection should be peaked (one strip), not flat.
+        col_mass = np.mean(ink, axis=0)
+        if col_mass.size >= 3:
+            peak = float(np.max(col_mass))
+            mean = float(np.mean(col_mass)) + 1e-6
+            score += min(0.8, peak / mean * 0.25)
+        return score
 
     def sort_regions(
         self, regions: List[Dict], direction: str, layout_type: str
@@ -436,3 +573,17 @@ class LayoutEngine:
                     (max(0, x), max(0, y), min(w, width - x), min(h, height - y))
                 )
         return kept
+
+
+def title_hint_from_notes(notes: str) -> str:
+    """Extract「標題：…」hint from layout notes."""
+    text = str(notes or "").strip()
+    if not text:
+        return ""
+    match = _TITLE_HINT_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    # notes sometimes is just the title wording itself
+    if 1 < len(text) <= 20 and "續欄" not in text and "正文" not in text:
+        return text
+    return ""
