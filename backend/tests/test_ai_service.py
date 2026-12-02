@@ -142,19 +142,21 @@ class AIServiceTests(unittest.TestCase):
 
         self.assertEqual("a1", result["articles"][0]["id"])
         prompt = service._text_json.call_args.args[0]
-        self.assertIn("已按视觉版面分区", prompt)
+        self.assertIn("版面几何", prompt)
         self.assertIn("標題文字", prompt)
         self.assertIn("正文文字", prompt)
         self.assertIn("保留繁体", prompt)
         self.assertIn("填字 ≠ 补写内容", prompt)
         self.assertIn("最可能单字", prompt)
-        self.assertIn("从正文主题推断", prompt)
-        self.assertIn("notes", prompt)
-        self.assertIn("article_id 只是计算机视觉的【初步】分组参考", prompt)
-        self.assertIn("语义连贯优先", prompt)
-        self.assertIn("跨栏接续", prompt)
-        self.assertIn("禁止跨文混接", prompt)
+        self.assertIn("禁止重新配对", prompt)
+        self.assertIn("不得】重新给标题换正文", prompt)
+        self.assertIn("自由语义归并", prompt)
+        self.assertIn("未绑定", prompt)
+        self.assertIn("unit_id", prompt)
+        self.assertNotIn("article_id 只是计算机视觉的【初步】分组参考", prompt)
         self.assertNotIn("回原图影像逐字辨认", prompt)
+        self.assertTrue(any("栏目绑定" in w for w in result.get("warnings") or []))
+        self.assertTrue(result.get("article_units"))
         self._assert_faithfulness_constraints(prompt)
 
     def test_aggregate_prompt_includes_faithfulness_constitution(self):

@@ -13,6 +13,8 @@ from typing import Dict, List
 
 from dotenv import load_dotenv
 
+from article_binder import bind_article_units, units_for_prompt
+
 # 忠实誊录「五条宪法」+ 禁改写规则。注入所有聚合/纠错/区域转写 prompt。
 # 目标：LLM 是忠实誊录员，不是编辑；不润色、不扩写。
 # 〔待辨〕只允许单字级替换填空；填字 ≠ 补写内容。
@@ -307,77 +309,85 @@ OCR 区域：
         direction: str = "vertical-rtl",
         hint: str = "",
     ) -> Dict:
-        """在已按视觉版面分区、栏内已排序的文本上做跨栏归并与纠错。
+        """在确定性栏目绑定后的文章单元上做文字层誊录与单元排序。
 
+        聚合前先用版面几何锁定标题-正文（article_id 仅兜底），LLM 不做跨组自由归并。
         ``hint`` 非空时追加到 prompt 末尾（重试兜底用）；默认空字符串保持原 prompt。
         """
-        compact = [
-            {
-                "region_id": region.get("region_id"),
-                "order": region.get("order"),
-                "label": region.get("label"),
-                "article_id": region.get("article_id"),
-                "direction": region.get("direction") or direction,
-                "text": region.get("raw_text") or region.get("final_region_text") or "",
-                "confidence": region.get("confidence", 0),
-                "notes": str(region.get("notes") or "")[:200],
-            }
-            for region in regions_with_ordered_text
-            if (region.get("raw_text") or region.get("final_region_text") or "").strip()
-            or str(region.get("notes") or "").strip()
-        ]
-        total_chars = sum(len(item["text"]) for item in compact)
-        if total_chars > 60000 and compact:
-            return self._aggregate_by_regions_chunked(
-                page_number, compact, page_image, direction, hint=hint
-            )
-        return self._aggregate_by_regions_once(
-            page_number, compact, page_image, direction, hint=hint
+        units = bind_article_units(regions_with_ordered_text, direction=direction)
+        compact_units = units_for_prompt(units)
+        total_chars = sum(len(str(u.get("ordered_text") or "")) for u in compact_units)
+        spatial_n = sum(1 for u in units if u.get("bind_method") == "spatial")
+        aid_n = sum(1 for u in units if u.get("bind_method") == "article_id")
+        bind_warning = (
+            f"栏目绑定：{sum(1 for u in units if u.get('bound'))}/{len(units)} 单元已锁定"
+            f"（空间 {spatial_n} / article_id兜底 {aid_n}）；"
+            f"未绑定 {sum(1 for u in units if not u.get('bound'))} 个（保守处理）。"
         )
+        if total_chars > 60000 and compact_units:
+            result = self._aggregate_by_units_chunked(
+                page_number, compact_units, page_image, direction, hint=hint
+            )
+        else:
+            result = self._aggregate_by_units_once(
+                page_number, compact_units, page_image, direction, hint=hint
+            )
+        warnings = list(result.get("warnings") or [])
+        warnings.insert(0, bind_warning)
+        result["warnings"] = warnings
+        result["article_units"] = compact_units
+        return result
 
     def _aggregate_by_regions_prompt(
-        self, page_number: int, regions: List[Dict], direction: str, hint: str = ""
+        self, page_number: int, units: List[Dict], direction: str, hint: str = ""
     ) -> str:
-        prompt = f"""你是民国报刊忠实誊录员兼版式编辑。输入是第 {page_number} 页已按视觉版面分区、且栏内已按阅读方向排好序的竖排繁体文本。
+        """兼容旧测试名：输入已是绑定后的文章单元列表。"""
+        return self._aggregate_by_units_prompt(
+            page_number, units, direction, hint=hint
+        )
+
+    def _aggregate_by_units_prompt(
+        self, page_number: int, units: List[Dict], direction: str, hint: str = ""
+    ) -> str:
+        prompt = f"""你是民国报刊忠实誊录员。输入是第 {page_number} 页已用【版面几何】确定性绑定好的文章单元（不是散碎片）。
 页面默认阅读方向：{direction}（vertical-rtl = 栏右→左、栏内上→下；horizontal-ltr = 行上→下、行内左→右）。
-每个 region 已带 region_id / order / label / article_id / direction / 排序后文本。
 
-⚠️ 关键：article_id 只是计算机视觉的【初步】分组参考。这份报纸版面往往极复杂，视觉分组可能把同一篇文章拆散到不同 article_id，或把相邻文章误并到同一 article_id。你必须以【语义】为准重新判断每个文本块的归属，不可机械照搬 article_id。
-
-归并原则（按优先级）：
-1. 语义连贯优先：两块文字若内容连续（同一事件/主题、前后句衔接、时间地点人物一致、措辞呼应），即使 article_id 不同也必须归为同一篇文章。
-2. 标题归属：标题区域与其下方/旁的正文若语义呼应，归为一篇（标题+副标题+正文）。
-3. 跨栏接续：竖排报纸一篇文章常跨多个相邻栏，栏间文字按阅读顺序自然接续，应合并。
-4. 边界判断：遇到新标题、新主题、或明显的视觉分隔（报头、广告框、启事、横线）才切分新文章。
-5. 禁止跨文混接：不同主题的散块绝不硬拼；宁可分成独立小块并在 warnings 说明，也不得张冠李戴。
+⚠️ 硬约束——禁止重新配对：
+1. 每个 unit 的 title_text 与 body_text 对应关系已由版面几何锁定（article_id 仅弱参考），你【不得】重新给标题换正文，也【不得】把 A 单元文字搬到 B 单元。
+2. 单元内文字已按阅读顺序排好（ordered_text）：你只做忠实誊录、明显错字纠正、把「{UNCERTAIN_MARK}」填成最可能单字；可理顺栏内换行，但不得调换单元内块序，不得跨单元拼接。
+3. 你的任务是：①单元内文字层处理；②把各单元按报纸阅读顺序排成 articles / corrected_text。不要做跨组「自由语义归并」。
+4. bound=false 的未绑定单元：单独成篇、保守处理，宁可短篇独立并在 warnings 说明，也禁止跨单元硬拼。
+5. kind 为 masthead / metadata 的报头与期号碎片：合并输出至多一篇，禁止把「一」「(二)三期星」等残片拆成独立新闻。
+6. kind 为 advertisement / caption / notice 的独立栏目：单独成篇，勿并入新闻正文，也勿借用其他新闻标题。
+7. 同一 title_text 全页只许出现一次；不得复制标题到另一篇。
 
 {FAITHFULNESS_CONSTITUTION}
 
 任务（按优先级）：
-1. 按语义把区域文本聚合为完整文章，正确区分报头(masthead)/标题/副标题/正文/广告(advertisement)/启事；保留栏/段换行层次，不得把整页粘成一行。标题与正文必须配对正确，禁止张冠李戴。
-2. 纠错与填字（填字 ≠ 补写内容）：纠正有字形证据支持的明显 OCR 错字；对「{UNCERTAIN_MARK}」只替换为上下文+可能字形推断的最可能单字，并在 corrections/warnings 标低置信；严禁新增 OCR 原文中不存在的字/句/段，严禁补写整句/整段、严禁扩写润色；保留繁体、异体字、历史措辞、人名地名与原文标点。
-3. 定标题：优先采用 label=title 区文本；若该区 OCR 像邻栏正文或为空，改用 notes 中「標題：…」或从正文主题推断（如小旅館、申報之停刊、返鄉運動會之籌備、金華宴、晶報六週紀念別刊）。补标题是归纳标题不是补写正文；不要无依据乱造标题；实在看不出才空标题并 warnings 说明。
-4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；标题单独成行写在对应正文前；不得为通顺而调序或擅自分段。硬约束：输出正文与输入 OCR 字数须基本一致（差异 ≤ ±20%），超出即虚增，必须删回。
+1. 每个绑定新闻单元输出一篇 article：title 用该单元 title_text（若为空可用 title_hint；仍空且 kind=article 才可从本单元正文归纳短标题——归纳标题≠补写正文）；body 只用该单元 body_text/ordered_text 中的正文，禁止混入其他单元文字。
+2. 纠错与填字（填字 ≠ 补写内容）：纠正有字形证据的明显 OCR 错字；对「{UNCERTAIN_MARK}」只做单字级替换；严禁新增 OCR 中不存在的字/句/段；保留繁体、异体字、历史措辞与原文标点。
+3. 单元间排序：按竖排报纸阅读顺序（栏右→左、栏内上→下）排列 articles；corrected_text 为按此顺序拼接的全文，标题单独成行写在对应正文前。
+4. 硬约束：输出正文与输入 OCR 字数须基本一致（差异 ≤ ±20%），超出即虚增，必须删回；待辨标记尽量消化为单字，禁止整篇残留大量「{UNCERTAIN_MARK}」。
 
 只返回一个 JSON 对象：
-{{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"region_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
+{{"articles":[{{"id":"unit-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"unit_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
 
-已分区且已排序的区域文本（含 notes 标题提示）：
-{json.dumps(regions, ensure_ascii=False)}"""
+已绑定的文章单元（按阅读顺序，勿跨单元搬字）：
+{json.dumps(units, ensure_ascii=False)}"""
         if hint:
             prompt = f"{prompt}\n\n{hint}"
         return prompt
 
-    def _aggregate_by_regions_once(
+    def _aggregate_by_units_once(
         self,
         page_number: int,
-        regions: List[Dict],
+        units: List[Dict],
         page_image: str | Path | None,
         direction: str,
         hint: str = "",
     ) -> Dict:
-        prompt = self._aggregate_by_regions_prompt(
-            page_number, regions, direction, hint=hint
+        prompt = self._aggregate_by_units_prompt(
+            page_number, units, direction, hint=hint
         )
         if page_image and self.supports_vision:
             try:
@@ -392,44 +402,68 @@ OCR 区域：
         result.setdefault("transcription_mode", "text-regions")
         return self._normalize_aggregate_result(result, direction)
 
-    def _aggregate_by_regions_chunked(
+    def _aggregate_by_regions_once(
         self,
         page_number: int,
-        regions: List[Dict],
+        regions_or_units: List[Dict],
         page_image: str | Path | None,
         direction: str,
         hint: str = "",
     ) -> Dict:
-        """大页保护：按 article_id 分组调用后合并。"""
-        by_article: Dict[str, List[Dict]] = {}
-        for region in regions:
-            key = str(region.get("article_id") or region.get("region_id") or "loose")
-            by_article.setdefault(key, []).append(region)
+        return self._aggregate_by_units_once(
+            page_number, regions_or_units, page_image, direction, hint=hint
+        )
 
+    def _aggregate_by_units_chunked(
+        self,
+        page_number: int,
+        units: List[Dict],
+        page_image: str | Path | None,
+        direction: str,
+        hint: str = "",
+    ) -> Dict:
+        """大页保护：按已绑定单元分块调用后合并（不再按散 region 自由归并）。"""
         merged_articles: List[Dict] = []
         merged_corrections: List[Dict] = []
         warnings: List[str] = []
         corrected_parts: List[str] = []
         mode = "text-regions"
 
-        for article_id, group in by_article.items():
-            group = sorted(group, key=lambda item: int(item.get("order") or 0))
+        batches: List[List[Dict]] = []
+        current: List[Dict] = []
+        current_chars = 0
+        for unit in units:
+            n = len(str(unit.get("ordered_text") or ""))
+            if current and current_chars + n > 50000:
+                batches.append(current)
+                current = []
+                current_chars = 0
+            current.append(unit)
+            current_chars += n
+        if current:
+            batches.append(current)
+
+        for batch_index, batch in enumerate(batches, 1):
             try:
-                part = self._aggregate_by_regions_once(
+                part = self._aggregate_by_units_once(
                     page_number,
-                    group,
+                    batch,
                     page_image=None,
                     direction=direction,
                     hint=hint,
                 )
             except Exception as error:
-                warnings.append(f"文章组 {article_id} 聚合失败: {error}")
-                corrected_parts.append("\n".join(r["text"] for r in group))
+                warnings.append(f"单元批次 {batch_index} 聚合失败: {error}")
+                corrected_parts.append(
+                    "\n\n".join(
+                        str(u.get("ordered_text") or "")
+                        for u in batch
+                        if u.get("ordered_text")
+                    )
+                )
                 continue
             mode = part.get("transcription_mode", mode)
             for article in part.get("articles") or []:
-                if not article.get("id"):
-                    article["id"] = article_id
                 merged_articles.append(article)
             merged_corrections.extend(part.get("corrections") or [])
             warnings.extend(part.get("warnings") or [])
@@ -442,10 +476,22 @@ OCR 区域：
                 "corrected_text": "\n\n".join(corrected_parts),
                 "corrections": merged_corrections,
                 "warnings": warnings
-                + ["大页已按 article_id 分块聚合后合并；请复核跨组文章边界。"],
+                + ["大页已按绑定单元分块聚合后合并；标题-正文绑定未重新配对。"],
                 "transcription_mode": mode,
             },
             direction,
+        )
+
+    def _aggregate_by_regions_chunked(
+        self,
+        page_number: int,
+        units: List[Dict],
+        page_image: str | Path | None,
+        direction: str,
+        hint: str = "",
+    ) -> Dict:
+        return self._aggregate_by_units_chunked(
+            page_number, units, page_image, direction, hint=hint
         )
 
     def _aggregate_prompt(
