@@ -14,16 +14,22 @@ from typing import Dict, List
 from dotenv import load_dotenv
 
 # 忠实誊录「五条宪法」+ 禁改写规则。注入所有聚合/纠错/区域转写 prompt。
-# 目标：LLM 是忠实誊录员，不是编辑；不润色改写。〔待辨〕处尽量据上下文填最可能字并标低置信。
+# 目标：LLM 是忠实誊录员，不是编辑；不润色、不扩写。
+# 〔待辨〕只允许单字级替换填空；填字 ≠ 补写内容。
 UNCERTAIN_MARK = "〔待辨〕"
 
 FAITHFULNESS_CONSTITUTION = f"""
 【忠实誊录宪法——必须遵守，优先级高于通顺与美观】
-1. 原图/OCR 字形证据优先于无依据编造；允许在「可能字形 + 上下文」双重线索下填入最可能的字。
+1. 原图/OCR 字形证据优先于无依据编造；允许在「可能字形 + 上下文」双重线索下，仅对「{UNCERTAIN_MARK}」占位或单字级模糊残字填入最可能的单字。
 2. 纠错：有字形证据（或字形+上下文双重确证）才可改正 OCR 错字；无任何依据不得乱造。
-3. 忠实性优先于通顺性：禁止改写措辞、禁止语义替换、禁止润色、禁止为通顺而调整语序或分段。
-4. 〔待辨〕填字策略：输入中的「{UNCERTAIN_MARK}」或模糊残字，应尽量根据上下文语义与可能字形，填入最可能的字，正文中不要留空占位。把握不高时仍须填字，并在 corrections 记录（original="{UNCERTAIN_MARK}", corrected=所填字, reason=上下文低置信推断, confidence≤0.5），同时写入 warnings。仅在完全无上下文、无从推断时才保留「{UNCERTAIN_MARK}」。
-5. 双向核验不可省略：输出前须自检每段文字都能对应到输入区域文本，不得虚增、重复回插或跨文混接。
+3. 忠实性优先于通顺性：禁止改写措辞、禁止语义替换、禁止润色、禁止为通顺而调整语序或分段；严禁新增句子、严禁补写整句/整段、严禁扩写。
+4. 〔待辨〕填字策略（填字 ≠ 补写内容）：
+   - 只允许把输入中已有的「{UNCERTAIN_MARK}」或单字级模糊残字，替换为据上下文语义 + 可能字形推断出的最可能单字；
+   - 严禁借「填字 / 不留空」新增 OCR 原文中不存在的字、句、段；不得补写整句/整段、不得扩写润色；
+   - 填了须在 corrections 记录（original="{UNCERTAIN_MARK}", corrected=所填字, reason=上下文低置信推断, confidence≤0.5），并写入 warnings；
+   - 把握不高也尽量填该单字；仅在完全无上下文、无从推断时才保留「{UNCERTAIN_MARK}」。
+5. 双向核验不可省略：输出前须自检每段文字都能与输入区域文本一一对应，不得虚增、重复回插或跨文混接。
+   硬约束：输出正文（corrected_text / 各篇 body）字数必须与输入 OCR 文本字数基本一致（差异 ≤ ±20%）；超出即视为虚增，必须删回 OCR 中不存在的字句后再输出。
 
 【硬性禁止】
 - 禁止将历史措辞改成现代说法（例如「今本」→「今天」、「幾十年来」→「十幾年来」）。
@@ -32,20 +38,23 @@ FAITHFULNESS_CONSTITUTION = f"""
 - 全文使用繁体；保留异体字、旧字形、历史用语、原文标点与原文分段。
 - 旧约定「□」一律先视为待辨位置，再按上述填字策略处理。
 - 禁止无上下文依据的胡乱编造。
+- 填字 ≠ 补写内容：不得因「不留空」而臆造原文没有的句子或段落。
 
 【标题】
 - 标题区 OCR 若为空、明显是邻栏正文、或与 layout notes 中的「標題：…」不符，应根据 notes 提示或正文主题补全标题。
 - 空标题文章须从正文语义推断合理标题（如正文讲小旅館则题「小旅館」）；确实看不出主题才允许空标题，并在 warnings 说明。
+- 补标题是「归纳标题」，不是「补写正文」；正文仍须与 OCR 原文 1:1 对应。
 
 【忠实度自检（输出 JSON 前逐条默查）】
 - 有没有改写/润色原文措辞？
-- 有没有无依据乱造？
+- 有没有无依据乱造、新增 OCR 中不存在的字句/段落（虚增）？
 - 有没有漏字、漏行、漏段？
 - 有没有无依据改动数字/专名/时间？
 - 有没有为通顺而调序或擅自分段？
-- 有没有该填却仍留「{UNCERTAIN_MARK}」空白？
+- 输出字数是否相对输入 OCR 超出 ±20%？若超出必须删回。
+- 有没有该填却仍留「{UNCERTAIN_MARK}」空白（仅单字占位）？
 - 有没有空标题却可从正文/notes 推断？
-若「无依据乱造 / 改写润色 / 无依据改专名」为「有」，必须改回；若「该填却留空 / 可推断却空标题」为「有」，必须补上后再输出。
+若「无依据乱造 / 改写润色 / 虚增补写 / 无依据改专名」为「有」，必须删回；若「该填却留空 / 可推断却空标题」为「有」，必须补上（仅单字填空或归纳标题）后再输出。
 """.strip()
 
 
@@ -194,7 +203,7 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
 {FAITHFULNESS_CONSTITUTION}
 
 只使用区域转写中已有的文字；不得添加区域中不存在的内容。按 region order 与 article_id 拼栏。
-对「{UNCERTAIN_MARK}」按宪法填字策略尽量填最可能字，并在 corrections/warnings 标低置信；禁止无据乱造。
+对「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写），并在 corrections/warnings 标低置信；严禁新增句子/段落；正文与 OCR 字数差异须 ≤ ±20%。
 只返回 JSON，含 corrected_text、articles（id,title,text）、corrections（region_id,original,corrected,reason,confidence）、warnings。
 
 区域证据：
@@ -229,8 +238,8 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
 {FAITHFULNESS_CONSTITUTION}
 
 原图为最高依据，OCR 文本只是草稿。利用 region order、label、article_id 组织文章。
-仅在字形证据充分（或字形+上下文双重确证）时纠正错字；「{UNCERTAIN_MARK}」按宪法尽量填字并标低置信。
-禁止现代化、禁止润色改写。只返回 JSON，含 corrected_text、articles（id, title, text）、
+仅在字形证据充分（或字形+上下文双重确证）时纠正错字；「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写）并标低置信。
+禁止现代化、禁止润色改写、禁止虚增扩写；正文与 OCR 字数差异须 ≤ ±20%。只返回 JSON，含 corrected_text、articles（id, title, text）、
 corrections（region_id, original, corrected, reason, confidence）、warnings。
 
 OCR 区域：
@@ -345,10 +354,10 @@ OCR 区域：
 {FAITHFULNESS_CONSTITUTION}
 
 任务（按优先级）：
-1. 按语义把区域文本聚合为完整文章，正确区分报头(masthead)/标题/副标题/正文/广告(advertisement)/启事；保留栏/段换行层次，不得把整页粘成一行。
-2. 纠错与填字：纠正有字形证据支持的明显 OCR 错字；对「{UNCERTAIN_MARK}」按宪法尽量根据上下文填最可能字，并在 corrections/warnings 标低置信；保留繁体、异体字、历史措辞、人名地名与原文标点；禁止无据乱造。
-3. 定标题：优先采用 label=title 区文本；若该区 OCR 像邻栏正文或为空，改用 notes 中「標題：…」或从正文主题推断（如小旅館、申報之停刊、返鄉運動會之籌備、金華宴、晶報六週紀念別刊）。不要无依据乱造标题；实在看不出才空标题并 warnings 说明。
-4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；标题单独成行写在对应正文前；不得为通顺而调序或擅自分段。
+1. 按语义把区域文本聚合为完整文章，正确区分报头(masthead)/标题/副标题/正文/广告(advertisement)/启事；保留栏/段换行层次，不得把整页粘成一行。标题与正文必须配对正确，禁止张冠李戴。
+2. 纠错与填字（填字 ≠ 补写内容）：纠正有字形证据支持的明显 OCR 错字；对「{UNCERTAIN_MARK}」只替换为上下文+可能字形推断的最可能单字，并在 corrections/warnings 标低置信；严禁新增 OCR 原文中不存在的字/句/段，严禁补写整句/整段、严禁扩写润色；保留繁体、异体字、历史措辞、人名地名与原文标点。
+3. 定标题：优先采用 label=title 区文本；若该区 OCR 像邻栏正文或为空，改用 notes 中「標題：…」或从正文主题推断（如小旅館、申報之停刊、返鄉運動會之籌備、金華宴、晶報六週紀念別刊）。补标题是归纳标题不是补写正文；不要无依据乱造标题；实在看不出才空标题并 warnings 说明。
+4. corrected_text = 整页按报纸阅读顺序（栏右→左）的忠实誊录全文；标题单独成行写在对应正文前；不得为通顺而调序或擅自分段。硬约束：输出正文与输入 OCR 字数须基本一致（差异 ≤ ±20%），超出即虚增，必须删回。
 
 只返回一个 JSON 对象：
 {{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"region_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
@@ -455,9 +464,9 @@ OCR 区域：
 {FAITHFULNESS_CONSTITUTION}
 
 任务（按优先级）：
-1. 跨栏/跨区域将文本块聚合为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留换行与栏位层次。
-2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；对「{UNCERTAIN_MARK}」按宪法尽量填最可能字并标低置信；保留繁体、历史措辞与人名地名；禁止无据乱造。
-3. 定标题：空标题须从正文语义推断；按报纸阅读顺序排列文章；禁止润色、禁止语义替换。
+1. 跨栏/跨区域将文本块聚合为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留换行与栏位层次。标题与正文必须配对正确。
+2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；对「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写）并标低置信；严禁新增句子/段落；保留繁体、历史措辞与人名地名。
+3. 定标题：空标题须从正文语义归纳（不是补写正文）；按报纸阅读顺序排列文章；禁止润色、禁止语义替换、禁止虚增扩写。硬约束：输出与 OCR 字数差异 ≤ ±20%。
 
 只返回一个 JSON 对象：
 {{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"block_id":1,"original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}

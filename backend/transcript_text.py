@@ -147,14 +147,19 @@ def choose_transcript_text(
     ocr_full = ocr_from_regions or ocr_page_raw
 
     if ocr_full:
-        # 默认以 OCR 为准；若聚合稿明显更少〔待辨〕且篇幅未塌缩，则采用聚合稿。
+        # 默认以 OCR 为准；若聚合稿明显更少〔待辨〕且篇幅未塌缩/未虚增，则采用聚合稿。
         ocr_out = ensure_titles_in_transcript(ocr_full, articles)
         agg = corrected.strip()
         if agg:
             ocr_pending = ocr_out.count(UNCERTAIN_MARK)
             agg_pending = agg.count(UNCERTAIN_MARK)
-            if agg_pending < ocr_pending and len(_han_compact(agg)) >= int(
-                0.55 * max(1, len(_han_compact(ocr_out)))
+            ocr_len = len(_han_compact(ocr_out))
+            agg_len = len(_han_compact(agg))
+            # 上限 1.5x：挡住「填字」被理解成扩写正文的虚增稿
+            if (
+                agg_pending < ocr_pending
+                and agg_len >= int(0.55 * max(1, ocr_len))
+                and agg_len <= int(1.5 * max(1, ocr_len))
             ):
                 return ensure_titles_in_transcript(agg, articles)
         return ocr_out

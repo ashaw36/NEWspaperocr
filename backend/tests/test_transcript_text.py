@@ -189,6 +189,27 @@ class ChooseTranscriptTextTests(unittest.TestCase):
         self.assertIn("北京人化石已失蹤", chosen)
         self.assertIn("決不是幾個人的刊物", chosen)
 
+    def test_rejects_inflated_aggregate_text(self):
+        """聚合稿虚增超过 1.5x 时回退 OCR，不采用扩写正文。"""
+        inflated = "臆造补写整句内容" * 40  # 远超 1.5x，且无〔待辨〕
+        page = {
+            "corrected_text": inflated,
+            "articles": [{"title": "題", "body": inflated}],
+        }
+        ocr_page = {
+            "regions": [
+                {
+                    "order": 1,
+                    "raw_text": f"甲{UNCERTAIN_MARK}丙丁戊己庚辛" * 10,
+                    "confidence": 0.8,
+                }
+            ]
+        }
+        chosen = choose_transcript_text(page, ocr_page=ocr_page)
+        self.assertIn(UNCERTAIN_MARK, chosen)
+        self.assertNotIn("臆造补写", chosen)
+        self.assertIn("甲", chosen)
+
 
 class SaveCorrectedUsesOcrTests(unittest.TestCase):
     def test_corrected_txt_uses_ocr_regions_not_articles_only(self):

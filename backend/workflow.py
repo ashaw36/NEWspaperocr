@@ -33,8 +33,10 @@ AGGREGATE_MAX_ATTEMPTS = 3
 AGGREGATE_RETRY_HINT = (
     "上次聚合质量不佳，请更严格按列从右到左、栏内从上到下排序，"
     "标题应为完整短语，避免截取以「之」「、」「，」等结尾的悬空片段，"
-    "空标题须从正文/notes 推断补上；〔待辨〕尽量据上下文填最可能字并标低置信；"
-    "正文应连贯成段而非单字碎片。"
+    "空标题须从正文/notes 推断补上（仅归纳标题，勿补写正文）；"
+    "〔待辨〕只替换为最可能单字并标低置信（填字≠补写），严禁新增句子/段落；"
+    "正文须与 OCR 原文 1:1 对应，字数差异 ≤ ±20%，禁止虚增扩写；"
+    "标题与正文必须配对正确；正文应连贯成段而非单字碎片。"
 )
 
 
@@ -2092,13 +2094,16 @@ class DocumentWorkflow:
         """忠实誊录 Agent：质量校验聚合 + 最多 3 轮自检回炉 + 写校勘报告。"""
         agent = TranscriptionAgent(self.ai, max_rounds=AGGREGATE_MAX_ATTEMPTS)
 
-        def aggregate_once(regions: List[Dict]) -> Dict:
+        def aggregate_once(
+            regions: List[Dict], aggregate_hint: str = ""
+        ) -> Dict:
             return self._aggregate_with_retry(
                 self.ai.aggregate_by_regions,
                 page_number,
                 regions,
                 page_image=page_image,
                 direction=direction,
+                base_hint=aggregate_hint,
             )
 
         # 不做失败区 / 待辨区视觉补录：誊录稿以 OCR 原文完整输出 + 低置信标注
@@ -2313,8 +2318,9 @@ class DocumentWorkflow:
 
         最多尝试 ``max_attempts`` 次；每次打分后保留最高分结果。
         全部不达标时不硬失败，返回得分最高的那次，并在 warnings 中说明。
-        第 2 次起若聚合函数支持 ``hint``，追加排序/标题质量提示以引导重采样。
+        ``base_hint``（如虚增回炉提示）始终注入；第 2 次起再追加排序/标题质量提示。
         """
+        base_hint = str(kwargs.pop("base_hint", "") or "").strip()
         best_result: Dict | None = None
         best_quality: Dict | None = None
         attempts_used = 0
@@ -2322,8 +2328,13 @@ class DocumentWorkflow:
         for attempt in range(1, max_attempts + 1):
             attempts_used = attempt
             call_kwargs = dict(kwargs)
-            if attempt > 1 and self._aggregate_fn_accepts_hint(aggregate_fn):
-                call_kwargs["hint"] = AGGREGATE_RETRY_HINT
+            hints: List[str] = []
+            if base_hint:
+                hints.append(base_hint)
+            if attempt > 1:
+                hints.append(AGGREGATE_RETRY_HINT)
+            if hints and self._aggregate_fn_accepts_hint(aggregate_fn):
+                call_kwargs["hint"] = "\n".join(hints)
             result = aggregate_fn(*args, **call_kwargs)
             if not isinstance(result, dict):
                 result = {

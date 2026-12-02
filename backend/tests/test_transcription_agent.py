@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock
 
 from ai_service import UNCERTAIN_MARK
-from transcription_agent import TranscriptionAgent, region_needs_vision_reocr
+from transcription_agent import TranscriptionAgent
 
 
 class TranscriptionAgentTests(unittest.TestCase):
@@ -147,12 +147,12 @@ class TranscriptionAgentTests(unittest.TestCase):
         )
         self.assertTrue(any("虚增" in i for i in issues))
 
-    def test_self_check_skips_inflation_when_raw_coverage_incomplete(self):
-        """raw 短、誊录长，但 coverage 有 empty/缺失 → 视为忠实补全，不报虚增。"""
+    def test_self_check_flags_inflation_even_when_coverage_incomplete(self):
+        """coverage 不完整也不再门控：3x 虚增必须拦下。"""
         agent = TranscriptionAgent(ai=None)
-        # 模拟实测：columnwise ~1100 字，LLM 补全 ~2000 字，比约 1.9
-        raw_short = "甲" * 1100
-        transcript_long = "乙" * 2100
+        # 模拟实测回归：OCR 464 → 正文 1557（约 3.36x）
+        raw_short = "甲" * 464
+        transcript_long = "乙" * 1557
         issues = agent.self_check(
             {
                 "corrected_text": transcript_long,
@@ -183,9 +183,56 @@ class TranscriptionAgentTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertFalse(any("虚增" in i for i in issues))
+        self.assertTrue(any("虚增" in i for i in issues))
         ratio = len(transcript_long) / len(raw_short)
-        self.assertGreater(ratio, 1.35)
+        self.assertGreater(ratio, 1.5)
+
+    def test_self_check_allows_mild_fill_under_inflation_threshold(self):
+        """单字填空导致的轻度膨胀（≤1.5）不报虚增。"""
+        agent = TranscriptionAgent(ai=None)
+        raw = "甲" * 100
+        mild = "乙" * 140  # 1.4x < 1.5
+        issues = agent.self_check(
+            {
+                "corrected_text": mild,
+                "articles": [{"id": "a1", "title": "t", "body": mild}],
+            },
+            [{"region_id": "r1", "raw_text": raw, "label": "body"}],
+            coverage=None,
+        )
+        self.assertFalse(any("虚增" in i for i in issues))
+
+    def test_inflation_refurnace_passes_aggregate_hint(self):
+        """虚增回炉下一轮聚合须带 INFLATION_REFURNACE_HINT。"""
+        from transcription_agent import INFLATION_REFURNACE_HINT
+
+        calls = []
+
+        def aggregate_once(regions, aggregate_hint=""):
+            calls.append(aggregate_hint)
+            # 第一轮虚增，第二轮收敛
+            if len(calls) == 1:
+                return {
+                    "corrected_text": "扩" * 200,
+                    "articles": [{"id": "a1", "title": "题", "body": "扩" * 200}],
+                    "warnings": [],
+                }
+            return {
+                "corrected_text": "原" * 100,
+                "articles": [{"id": "a1", "title": "题", "body": "原" * 100}],
+                "warnings": [],
+            }
+
+        agent = TranscriptionAgent(ai=None, max_rounds=3)
+        agent.run(
+            page_number=1,
+            regions=[{"region_id": "r1", "raw_text": "原" * 100}],
+            aggregate_once=aggregate_once,
+            coverage=None,
+        )
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual("", calls[0])
+        self.assertIn(INFLATION_REFURNACE_HINT, calls[1])
 
     def test_collation_report_lists_uncertain_mark(self):
         agent = TranscriptionAgent(ai=None, max_rounds=1)
@@ -429,37 +476,6 @@ class CollationReportWriteTests(unittest.TestCase):
         self.assertEqual("大公報", doc["title"])
         self.assertIn("民國三十四年", doc["date"])
 
-    def test_region_needs_vision_reocr_for_ocr_failed(self):
-        self.assertTrue(
-            region_needs_vision_reocr(
-                {"ocr_failed": True, "raw_text": "", "confidence": 0.0}
-            )
-        )
-        self.assertTrue(
-            region_needs_vision_reocr(
-                {"has_ink": True, "raw_text": "", "confidence": 0.9}
-            )
-        )
-        self.assertTrue(
-            region_needs_vision_reocr(
-                {
-                    "has_ink": True,
-                    "raw_text": "殘",
-                    "confidence": 0.2,
-                }
-            )
-        )
-        self.assertFalse(
-            region_needs_vision_reocr(
-                {
-                    "ocr_failed": False,
-                    "has_ink": True,
-                    "raw_text": "正常正文",
-                    "confidence": 0.9,
-                }
-            )
-        )
-
     def test_self_check_flags_ocr_failed_regions(self):
         agent = TranscriptionAgent(ai=None)
         issues = agent.self_check(
@@ -477,49 +493,30 @@ class CollationReportWriteTests(unittest.TestCase):
         )
         self.assertTrue(any("OCR失败" in i for i in issues))
 
-    def test_pre_reocr_fills_ocr_failed_before_aggregate(self):
-        """有墨无字区域应在首轮聚合前被视觉补录回填。"""
+    def test_reocr_callback_ignored_keeps_ocr_text(self):
+        """视觉补录已停用：即使传入 reocr_region 也不改写 OCR 原文。"""
         agent = TranscriptionAgent(ai=None, max_rounds=1)
         regions = [
             {
                 "region_id": "r1",
-                "raw_text": "",
-                "final_region_text": "",
-                "confidence": 0.0,
+                "raw_text": "〔待辨〕" * 12,
+                "final_region_text": "〔待辨〕" * 12,
+                "confidence": 0.2,
                 "ocr_failed": True,
                 "has_ink": True,
-            },
-            {
-                "region_id": "r2",
-                "raw_text": "已有正文",
-                "confidence": 0.9,
-            },
+            }
         ]
-        seen = {"texts": []}
+        seen = {"called": False}
 
         def reocr_region(region):
-            self.assertEqual("r1", region["region_id"])
-            return {
-                **region,
-                "raw_text": "視覺補錄正文一段",
-                "final_region_text": "視覺補錄正文一段",
-                "confidence": 0.8,
-            }
+            seen["called"] = True
+            return {**region, "raw_text": "不應出現的補錄"}
 
         def aggregate_once(regs):
-            seen["texts"] = [
-                str(r.get("raw_text") or "") for r in regs if r.get("region_id") == "r1"
-            ]
+            self.assertEqual("〔待辨〕" * 12, regs[0]["raw_text"])
             return {
-                "articles": [
-                    {
-                        "id": "a1",
-                        "title": "t",
-                        "subtitle": "",
-                        "body": "視覺補錄正文一段\n已有正文",
-                    }
-                ],
-                "corrected_text": "視覺補錄正文一段\n已有正文",
+                "articles": [{"id": "a1", "title": "", "body": regs[0]["raw_text"]}],
+                "corrected_text": regs[0]["raw_text"],
                 "warnings": [],
             }
 
@@ -528,47 +525,10 @@ class CollationReportWriteTests(unittest.TestCase):
             regions=regions,
             aggregate_once=aggregate_once,
             reocr_region=reocr_region,
-            coverage={
-                "check": {
-                    "ok": True,
-                    "missing_regions": 0,
-                    "pending_regions": 0,
-                    "ocr_failed_regions": 0,
-                    "warnings": [],
-                }
-            },
         )
-        self.assertEqual(["視覺補錄正文一段"], seen["texts"])
-        self.assertIn("視覺補錄正文一段", result["corrected_text"])
-
-    def test_refurnace_reocr_on_ocr_failed_issue(self):
-        agent = TranscriptionAgent(ai=None)
-        regions = [
-            {
-                "region_id": "r10",
-                "raw_text": "",
-                "confidence": 0.0,
-                "ocr_failed": True,
-                "has_ink": True,
-                "ocr_conflicts": [],
-            }
-        ]
-
-        def reocr_region(region):
-            return {
-                **region,
-                "raw_text": "補上的字",
-                "final_region_text": "補上的字",
-            }
-
-        updated = agent.refurnace(
-            regions,
-            ["OCR失败 1 个区域（有墨无字）"],
-            reocr_region=reocr_region,
-        )
-        self.assertEqual("補上的字", updated[0]["raw_text"])
-        self.assertFalse(updated[0].get("ocr_failed"))
-        self.assertTrue(updated[0].get("_refurnaced"))
+        self.assertFalse(seen["called"])
+        self.assertIn("〔待辨〕", result["corrected_text"])
+        self.assertNotIn("不應出現的補錄", result["corrected_text"])
 
 
 if __name__ == "__main__":

@@ -16,10 +16,15 @@ from glyph_arbiter import GlyphArbiter, majority_vote
 MAX_AGENT_ROUNDS = 3
 
 # 誊录稿相对 OCR raw 的虚增/萎缩阈值（字符比）
-INFLATION_RATIO = 1.35
+# 1.5：允许单字级〔待辨〕填空与轻微纠错，拦住 2x+ 虚增扩写。
+INFLATION_RATIO = 1.5
 DEFLATION_RATIO = 0.45
-# 置信度低于此值时，首轮/回炉可走视觉区域补录
-VISION_REOCR_CONFIDENCE = 0.35
+
+INFLATION_REFURNACE_HINT = (
+    "【虚增回炉硬约束】你上一轮虚增了，请严格 1:1 对应 OCR 原文，"
+    "删除所有 OCR 中不存在的字句。填字只允许替换〔待辨〕单字占位符，"
+    "严禁新增句子/整段/扩写；输出正文与输入 OCR 字数差异须 ≤ ±20%。"
+)
 
 
 class TranscriptionAgent:
@@ -33,7 +38,7 @@ class TranscriptionAgent:
         *,
         page_number: int,
         regions: List[Dict],
-        aggregate_once: Callable[[List[Dict]], Dict],
+        aggregate_once: Callable[..., Dict],
         coverage: Dict | None = None,
         task: Dict | None = None,
         reocr_region: Callable[[Dict], Dict] | None = None,
@@ -41,19 +46,21 @@ class TranscriptionAgent:
         """多轮：聚合 → 忠实/完整自检 → 回炉 → 校勘报告。
 
         ``aggregate_once(regions)`` 应返回与 ``aggregate_by_regions`` 同形的 dict。
-        ``reocr_region`` 可选：对 ocr_failed / 极低置信区域做视觉忠实转写，
-        返回更新后的 region dict（须含 raw_text / final_region_text）。
+        若回调接受 ``aggregate_hint``，虚增回炉时会传入 INFLATION_REFURNACE_HINT。
+        ``reocr_region`` 已停用（保留参数兼容调用方）；不再做失败区/待辨视觉补录。
+        誊录稿正文由 ``choose_transcript_text`` 完整输出 OCR 原文并标注低置信。
         """
+        del reocr_region  # 明确忽略：不做视觉补录
         current = [dict(region) for region in regions]
-        # 首轮聚合前先补录有墨无字区域，否则 empty text 会被 aggregate 过滤掉
-        if reocr_region:
-            current = self._reocr_failed_regions(current, reocr_region)
         audit: List[Dict] = []
         best: Dict | None = None
         best_score = -1.0
+        previous_issues: List[str] = []
 
         for round_n in range(1, self.max_rounds + 1):
-            aggregated = aggregate_once(current)
+            aggregated = self._invoke_aggregate(
+                aggregate_once, current, previous_issues
+            )
             if not isinstance(aggregated, dict):
                 aggregated = {"articles": [], "warnings": ["聚合返回非 dict"]}
             quality = score_aggregation(aggregated)
@@ -75,6 +82,9 @@ class TranscriptionAgent:
                 }
             )
             score = float(quality.get("score") or 0.0) - 0.02 * len(issues)
+            # 虚增优先降权，避免扩写稿因「通顺」抢走 best
+            if any("虚增" in i for i in issues):
+                score -= 0.5
             if best is None or score > best_score:
                 best = aggregated
                 best_score = score
@@ -83,11 +93,12 @@ class TranscriptionAgent:
             if round_n >= self.max_rounds:
                 audit[-1]["action"] = "stop-max-rounds"
                 break
-            current = self.refurnace(current, issues, reocr_region=reocr_region)
+            current = self.refurnace(current, issues)
             audit[-1]["action"] = "refurnace"
             audit[-1]["refurnace_regions"] = [
                 r.get("region_id") for r in current if r.get("_refurnaced")
             ]
+            previous_issues = list(issues)
 
         assert best is not None
         # 末轮仍有问题：把未决冲突落成〔待辨〕，避免虚假确定
@@ -125,6 +136,22 @@ class TranscriptionAgent:
                     best["warnings"].append(msg)
         return best
 
+    @staticmethod
+    def _invoke_aggregate(
+        aggregate_once: Callable[..., Dict],
+        regions: List[Dict],
+        previous_issues: Sequence[str],
+    ) -> Dict:
+        hint = ""
+        if any("虚增" in i for i in previous_issues):
+            hint = INFLATION_REFURNACE_HINT
+        if hint:
+            try:
+                return aggregate_once(regions, aggregate_hint=hint)
+            except TypeError:
+                pass
+        return aggregate_once(regions)
+
     def self_check(
         self,
         aggregated: Dict,
@@ -147,9 +174,10 @@ class TranscriptionAgent:
         else:
             check = None
 
-        # 整页字符比仅在 raw 覆盖完整时才作虚增信号。
-        # columnwise OCR 常漏区/漏字，LLM 忠实补全会把比值抬到 1.9+，那是补全不是虚增。
-        if raw_compact and corr_compact and _raw_coverage_complete(coverage, check):
+        # 虚增检测：不依赖 coverage 是否完整。
+        # 历史回归：coverage 不完整时门控跳过，导致 3x+ 虚增漏检。
+        # 阈值 1.5：允许〔待辨〕单字填空，拦住大幅扩写。
+        if raw_compact and corr_compact:
             ratio = len(corr_compact) / max(1, len(raw_compact))
             if ratio > INFLATION_RATIO:
                 issues.append(
@@ -205,38 +233,6 @@ class TranscriptionAgent:
 
         return issues
 
-    def _reocr_failed_regions(
-        self,
-        regions: List[Dict],
-        reocr_region: Callable[[Dict], Dict],
-    ) -> List[Dict]:
-        """对 ocr_failed / 极低置信区域调用视觉补录，回填 raw_text。"""
-        updated: List[Dict] = []
-        for region in regions:
-            item = dict(region)
-            if not region_needs_vision_reocr(item):
-                updated.append(item)
-                continue
-            try:
-                refreshed = reocr_region(item)
-            except Exception:
-                updated.append(item)
-                continue
-            if isinstance(refreshed, dict) and (
-                refreshed.get("raw_text") or refreshed.get("final_region_text")
-            ):
-                item.update(refreshed)
-                text = str(
-                    item.get("raw_text") or item.get("final_region_text") or ""
-                ).strip()
-                if text:
-                    item["raw_text"] = text
-                    item["final_region_text"] = text
-                    item["ocr_failed"] = False
-                    item["_vision_reocr"] = True
-            updated.append(item)
-        return updated
-
     def refurnace(
         self,
         regions: List[Dict],
@@ -244,43 +240,15 @@ class TranscriptionAgent:
         *,
         reocr_region: Callable[[Dict], Dict] | None = None,
     ) -> List[Dict]:
-        """回炉：低置信/冲突/ocr_failed 区域重取或仲裁；无法解决则标〔待辨〕。"""
+        """回炉：仅对引擎冲突做字形仲裁；不再视觉补录失败区/待辨。"""
+        del reocr_region  # 已停用
+        del issues
         updated: List[Dict] = []
-        issue_text = " ".join(issues)
-        want_reocr = (
-            "漏字" in issue_text
-            or "冲突" in issue_text
-            or "虚增" in issue_text
-            or "OCR失败" in issue_text
-        )
         for region in regions:
             item = dict(region)
             item.pop("_refurnaced", None)
             conflicts = list(item.get("ocr_conflicts") or [])
-            low_conf = float(item.get("confidence") or 1.0) < 0.72
-            failed = region_needs_vision_reocr(item)
             touched = False
-
-            if want_reocr and reocr_region and (conflicts or low_conf or failed):
-                try:
-                    refreshed = reocr_region(item)
-                    if isinstance(refreshed, dict) and (
-                        refreshed.get("raw_text") or refreshed.get("final_region_text")
-                    ):
-                        item.update(refreshed)
-                        text = str(
-                            item.get("raw_text")
-                            or item.get("final_region_text")
-                            or ""
-                        ).strip()
-                        if text:
-                            item["raw_text"] = text
-                            item["final_region_text"] = text
-                            item["ocr_failed"] = False
-                            item["_vision_reocr"] = True
-                        touched = True
-                except Exception:
-                    pass
 
             if conflicts:
                 crop = item.get("_crop_image") or item.get("crop_path")
@@ -340,45 +308,3 @@ class TranscriptionAgent:
 
 def _compact(text: str) -> str:
     return "".join(ch for ch in str(text or "") if not ch.isspace())
-
-
-def region_needs_vision_reocr(region: Dict) -> bool:
-    """ocr_failed（有墨无字）或置信度极低 → 需要视觉区域补录。"""
-    if bool(region.get("ocr_failed")):
-        return True
-    text = str(region.get("raw_text") or region.get("final_region_text") or "").strip()
-    if region.get("has_ink") and not text:
-        return True
-    try:
-        confidence = float(region.get("confidence") or 1.0)
-    except (TypeError, ValueError):
-        confidence = 1.0
-    return confidence < VISION_REOCR_CONFIDENCE and bool(region.get("has_ink") or text)
-
-
-def _raw_coverage_complete(coverage: Dict | None, check: Dict | None) -> bool:
-    """raw 覆盖是否完整：无 empty / missing / pending 区域才视为完整。
-
-    有空区或未核区时，誊录稿长于 raw 更可能是忠实补全，不能当虚增。
-    """
-    if check is None and not coverage:
-        # 无覆盖信息时不启用整页字符比虚增判据，避免误报空转
-        return False
-    check = check or {}
-    if int(check.get("missing_regions") or 0) > 0:
-        return False
-    if int(check.get("pending_regions") or 0) > 0:
-        return False
-    if int(check.get("empty_regions") or 0) > 0:
-        return False
-    if int(check.get("ocr_failed_regions") or 0) > 0:
-        return False
-    regions = (coverage or {}).get("regions") or []
-    for entry in regions:
-        status = str(entry.get("status") or "")
-        if status in {"empty", "missing", "pending", "ocr_failed"}:
-            return False
-    # check.ok 且无 empty 才算完整；仅 ok=True 不够（empty 不破坏 ok）
-    if regions:
-        return True
-    return bool(check.get("ok")) and int(check.get("empty_regions") or 0) == 0
