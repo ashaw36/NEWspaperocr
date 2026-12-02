@@ -10,10 +10,17 @@ class TranscriptionAgentTests(unittest.TestCase):
         agent = TranscriptionAgent(ai=None, max_rounds=3)
         regions = [
             {
+                "region_id": "r0",
+                "label": "title",
+                "raw_text": "發刊辭",
+                "confidence": 0.9,
+            },
+            {
                 "region_id": "r1",
+                "label": "body",
                 "raw_text": "今本創刊號出版，幾十年來思想開放。",
                 "confidence": 0.9,
-            }
+            },
         ]
 
         def aggregate_once(_regions):
@@ -185,13 +192,16 @@ class TranscriptionAgentTests(unittest.TestCase):
         )
         self.assertTrue(any("虚增" in i for i in issues))
         ratio = len(transcript_long) / len(raw_short)
-        self.assertGreater(ratio, 1.5)
+        self.assertGreater(ratio, 1.12)
 
     def test_self_check_allows_mild_fill_under_inflation_threshold(self):
-        """单字填空导致的轻度膨胀（≤1.5）不报虚增。"""
+        """稀疏单字替换：长度不变且可对齐，不报虚增/编造。"""
         agent = TranscriptionAgent(ai=None)
         raw = "甲" * 100
-        mild = "乙" * 140  # 1.4x < 1.5
+        chars = list(raw)
+        for idx in (10, 30, 50, 70, 90):
+            chars[idx] = "乙"
+        mild = "".join(chars)
         issues = agent.self_check(
             {
                 "corrected_text": mild,
@@ -201,6 +211,21 @@ class TranscriptionAgentTests(unittest.TestCase):
             coverage=None,
         )
         self.assertFalse(any("虚增" in i for i in issues))
+        self.assertFalse(any("编造" in i for i in issues))
+
+    def test_self_check_flags_hallucinated_modern_content(self):
+        agent = TranscriptionAgent(ai=None)
+        raw = "返鄉運動會之墾殖班昨日成立並開始訓練"
+        hallucinated = raw + "江泽民张国焘邓颖超"
+        issues = agent.self_check(
+            {
+                "corrected_text": hallucinated,
+                "articles": [{"id": "a1", "title": "t", "body": hallucinated}],
+            },
+            [{"region_id": "r1", "raw_text": raw, "label": "body"}],
+            coverage=None,
+        )
+        self.assertTrue(any("编造" in i or "虚增" in i for i in issues))
 
     def test_inflation_refurnace_passes_aggregate_hint(self):
         """虚增回炉下一轮聚合须带 INFLATION_REFURNACE_HINT。"""

@@ -91,9 +91,18 @@ def score_aggregation(result: Dict) -> Dict:
         aid = str(article.get("id") or index)
         title = str(article.get("title") or "").strip()
         body = str(article.get("body") or "").strip()
+        kind = str(article.get("kind") or "").strip().lower()
 
-        t_score, t_issues = _score_title(title, aid)
-        b_score, b_issues = _score_body(body, aid)
+        # 报头/元数据/广告允许空标题；正文可短
+        if kind in {"masthead", "metadata", "advertisement", "caption", "notice"}:
+            t_score, t_issues = (1.0, []) if not title else _score_title(title, aid)
+            if body:
+                b_score, b_issues = _score_body(body, aid)
+            else:
+                b_score, b_issues = 1.0, []
+        else:
+            t_score, t_issues = _score_title(title, aid)
+            b_score, b_issues = _score_body(body, aid)
         title_scores.append(t_score)
         body_scores.append(b_score)
         issues.extend(t_issues)

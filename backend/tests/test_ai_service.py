@@ -97,22 +97,22 @@ class AIServiceTests(unittest.TestCase):
 
         service._text_json.assert_not_called()
 
-    def test_aggregate_by_regions_prompt_uses_ordered_region_text(self):
+    def test_aggregate_by_regions_uses_deterministic_assemble_and_proofread(self):
         service = AIService.__new__(AIService)
         service.vision_model = None
-        service.client = None
+        service.client = object()
         service._text_json = Mock(
             return_value={
                 "articles": [
                     {
                         "id": "a1",
-                        "title": "標題",
+                        "title": "標題文字",
                         "subtitle": "",
-                        "body": "正文",
+                        "body": "正文文字",
                         "direction": "vertical-rtl",
                     }
                 ],
-                "corrected_text": "標題\n正文",
+                "corrected_text": "標題文字\n正文文字",
                 "corrections": [],
                 "warnings": [],
             }
@@ -125,6 +125,7 @@ class AIServiceTests(unittest.TestCase):
                 "label": "title",
                 "article_id": "a1",
                 "direction": "vertical-rtl",
+                "bbox": {"x": 0.8, "y": 0.1, "width": 0.04, "height": 0.3},
                 "raw_text": "標題文字",
                 "confidence": 0.9,
             },
@@ -134,30 +135,118 @@ class AIServiceTests(unittest.TestCase):
                 "label": "body",
                 "article_id": "a1",
                 "direction": "vertical-rtl",
+                "bbox": {"x": 0.7, "y": 0.1, "width": 0.08, "height": 0.5},
                 "raw_text": "正文文字",
                 "confidence": 0.85,
             },
         ]
         result = service.aggregate_by_regions(1, regions, direction="vertical-rtl")
 
-        self.assertEqual("a1", result["articles"][0]["id"])
+        self.assertTrue(result["articles"])
+        self.assertIn("標題文字", result["articles"][0]["title"])
+        self.assertIn("正文文字", result["articles"][0]["body"])
         prompt = service._text_json.call_args.args[0]
-        self.assertIn("版面几何", prompt)
+        self.assertIn("单字校对员", prompt)
         self.assertIn("標題文字", prompt)
         self.assertIn("正文文字", prompt)
         self.assertIn("保留繁体", prompt)
-        self.assertIn("填字 ≠ 补写内容", prompt)
-        self.assertIn("最可能单字", prompt)
-        self.assertIn("禁止重新配对", prompt)
-        self.assertIn("不得】重新给标题换正文", prompt)
-        self.assertIn("自由语义归并", prompt)
-        self.assertIn("未绑定", prompt)
-        self.assertIn("unit_id", prompt)
-        self.assertNotIn("article_id 只是计算机视觉的【初步】分组参考", prompt)
+        self.assertIn("不得重新生成", prompt)
+        self.assertIn("单字替换", prompt)
         self.assertNotIn("回原图影像逐字辨认", prompt)
         self.assertTrue(any("栏目绑定" in w for w in result.get("warnings") or []))
+        self.assertTrue(any("确定性拼接" in w for w in result.get("warnings") or []))
         self.assertTrue(result.get("article_units"))
         self._assert_faithfulness_constraints(prompt)
+
+    def test_aggregate_falls_back_on_insufficient_balance(self):
+        """校对余额不足时仍返回确定性拼接稿，不抛错。"""
+        service = AIService.__new__(AIService)
+        service.vision_model = None
+        service.client = object()
+        service._text_json = Mock(
+            side_effect=AIInsufficientBalanceError("AI 服务账户余额不足")
+        )
+        regions = [
+            {
+                "region_id": "r1",
+                "order": 1,
+                "label": "title",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.8, "y": 0.1, "width": 0.04, "height": 0.3},
+                "raw_text": "標題",
+                "confidence": 0.9,
+            },
+            {
+                "region_id": "r2",
+                "order": 2,
+                "label": "body",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.7, "y": 0.1, "width": 0.08, "height": 0.5},
+                "raw_text": "正文內容",
+                "confidence": 0.85,
+            },
+        ]
+        result = service.aggregate_by_regions(1, regions, direction="vertical-rtl")
+        self.assertTrue(result["articles"])
+        self.assertIn("正文", result["articles"][0]["body"])
+        self.assertEqual("deterministic-assemble", result.get("transcription_mode"))
+        self.assertTrue(
+            any("校对调用失败" in w for w in result.get("warnings") or [])
+        )
+
+    def test_aggregate_falls_back_when_proofread_hallucinates(self):
+        service = AIService.__new__(AIService)
+        service.vision_model = None
+        service.client = object()
+        # property available reads client
+        service._text_json = Mock(
+            return_value={
+                "articles": [
+                    {
+                        "id": "a1",
+                        "title": "標題文字",
+                        "subtitle": "",
+                        "body": "二千六百九十六年中國國民黨江泽民张国焘邓颖超黄洋界上炮声隆",
+                        "direction": "vertical-rtl",
+                    }
+                ],
+                "corrected_text": "標題文字\n二千六百九十六年中國國民黨江泽民张国焘邓颖超黄洋界上炮声隆",
+                "corrections": [],
+                "warnings": [],
+            }
+        )
+        regions = [
+            {
+                "region_id": "r1",
+                "order": 1,
+                "label": "title",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.8, "y": 0.1, "width": 0.04, "height": 0.3},
+                "raw_text": "標題文字",
+                "confidence": 0.9,
+            },
+            {
+                "region_id": "r2",
+                "order": 2,
+                "label": "body",
+                "article_id": "a1",
+                "direction": "vertical-rtl",
+                "bbox": {"x": 0.7, "y": 0.1, "width": 0.08, "height": 0.5},
+                "raw_text": "正文文字若干內容在此",
+                "confidence": 0.85,
+            },
+        ]
+        result = service.aggregate_by_regions(1, regions, direction="vertical-rtl")
+        body = result["articles"][0]["body"]
+        self.assertIn("正文文字", body)
+        self.assertNotIn("江泽民", body)
+        self.assertNotIn("黄洋界", body)
+        self.assertTrue(
+            any("对齐校验" in w or "回退" in w for w in result.get("warnings") or [])
+        )
 
     def test_aggregate_prompt_includes_faithfulness_constitution(self):
         service = AIService.__new__(AIService)
@@ -244,19 +333,15 @@ class AIServiceTests(unittest.TestCase):
         self.assertNotIn("对每个待辨位置逐字辨认", no_draft_prompt)
 
     def _assert_faithfulness_constraints(self, prompt: str) -> None:
-        self.assertIn("忠实誊录宪法", prompt)
+        self.assertIn("忠实校对宪法", prompt)
         self.assertIn("〔待辨〕", prompt)
-        self.assertIn("禁止改写", prompt)
-        self.assertIn("禁止语义替换", prompt)
-        self.assertIn("忠实度自检", prompt)
+        self.assertIn("单字替换", prompt)
         self.assertIn("字形证据", prompt)
-        self.assertIn("填字策略", prompt)
-        self.assertIn("填字 ≠ 补写内容", prompt)
-        self.assertIn("±20%", prompt)
-        self.assertIn("严禁新增句子", prompt)
-        # Classic customer failure modes must be explicitly banned.
         self.assertIn("今本", prompt)
         self.assertIn("今天", prompt)
+        self.assertTrue(
+            "禁止新增" in prompt or "严禁新增" in prompt or "不得重新生成" in prompt
+        )
 
     def test_enrich_layout_prompt_has_title_bbox_rules(self):
         service = AIService.__new__(AIService)

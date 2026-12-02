@@ -2164,12 +2164,25 @@ class DocumentWorkflow:
                 hints.append(title)
 
         used = set()
+        skip_kinds = {
+            "masthead",
+            "metadata",
+            "advertisement",
+            "caption",
+            "notice",
+            "announcement",
+        }
         for article in articles:
             title = str(article.get("title") or "").strip()
             if title:
                 used.add(title)
                 continue
+            kind = str(article.get("kind") or "").strip().lower()
+            if kind in skip_kinds:
+                continue
             body = str(article.get("body") or "")
+            if not body.strip():
+                continue
             body_han = DocumentWorkflow._compact_han(body)
             for hint in hints:
                 if hint in used:
@@ -2185,6 +2198,7 @@ class DocumentWorkflow:
                     result["warnings"] = warnings
                     break
 
+        orphan_hints: List[str] = []
         for hint in hints:
             if hint in used:
                 continue
@@ -2195,22 +2209,49 @@ class DocumentWorkflow:
                 if other and hint != other
             ):
                 continue
-            # Title region recognized but not attached to any article yet.
-            articles.append(
-                {
-                    "id": f"title-hint-{len(articles)+1}",
-                    "title": hint,
-                    "subtitle": "",
-                    "body": "",
-                    "direction": "vertical-rtl",
-                }
-            )
+            orphan_hints.append(hint)
             used.add(hint)
+
+        # 禁止再挂「有标题无正文」空壳短篇；未入篇标题并入 metadata
+        if orphan_hints:
+            meta = next(
+                (
+                    a
+                    for a in articles
+                    if str(a.get("kind") or "").lower() == "metadata"
+                ),
+                None,
+            )
+            blob = "\n".join(orphan_hints)
+            if meta is None:
+                articles.append(
+                    {
+                        "id": f"metadata-orphan-titles",
+                        "title": "",
+                        "subtitle": "",
+                        "body": blob,
+                        "direction": "vertical-rtl",
+                        "kind": "metadata",
+                    }
+                )
+            else:
+                body = str(meta.get("body") or "").strip()
+                meta["body"] = f"{body}\n{blob}".strip() if body else blob
             warnings = list(result.get("warnings") or [])
-            warnings.append(f"标题「{hint}」已从 layout notes/OCR 保留（暂无对应正文）")
+            warnings.append(
+                "未绑定标题已并入 metadata（避免空正文标题篇）："
+                + "、".join(orphan_hints)
+            )
             result["warnings"] = warnings
 
         result["articles"] = articles
+        # 标题补全/降级后重建全文，保持「标题紧跟正文」
+        try:
+            from proofread_guard import _rebuild_corrected_text
+
+            result["corrected_text"] = _rebuild_corrected_text(articles)
+        except Exception:
+            pass
         return result
 
     def _vision_reocr_region(

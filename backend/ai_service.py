@@ -14,49 +14,38 @@ from typing import Dict, List
 from dotenv import load_dotenv
 
 from article_binder import bind_article_units, units_for_prompt
+from proofread_guard import assemble_articles_from_units, merge_proofread_into_base
 
-# 忠实誊录「五条宪法」+ 禁改写规则。注入所有聚合/纠错/区域转写 prompt。
-# 目标：LLM 是忠实誊录员，不是编辑；不润色、不扩写。
-# 〔待辨〕只允许单字级替换填空；填字 ≠ 补写内容。
+# 忠实校对宪法。聚合层：正文由确定性拼接生成；LLM 只做单字级校对。
+# 〔待辨〕只允许单字级替换填空；填字 ≠ 补写内容。禁止生成/改写正文。
 UNCERTAIN_MARK = "〔待辨〕"
 
 FAITHFULNESS_CONSTITUTION = f"""
-【忠实誊录宪法——必须遵守，优先级高于通顺与美观】
-1. 原图/OCR 字形证据优先于无依据编造；允许在「可能字形 + 上下文」双重线索下，仅对「{UNCERTAIN_MARK}」占位或单字级模糊残字填入最可能的单字。
-2. 纠错：有字形证据（或字形+上下文双重确证）才可改正 OCR 错字；无任何依据不得乱造。
-3. 忠实性优先于通顺性：禁止改写措辞、禁止语义替换、禁止润色、禁止为通顺而调整语序或分段；严禁新增句子、严禁补写整句/整段、严禁扩写。
-4. 〔待辨〕填字策略（填字 ≠ 补写内容）：
-   - 只允许把输入中已有的「{UNCERTAIN_MARK}」或单字级模糊残字，替换为据上下文语义 + 可能字形推断出的最可能单字；
-   - 严禁借「填字 / 不留空」新增 OCR 原文中不存在的字、句、段；不得补写整句/整段、不得扩写润色；
-   - 填了须在 corrections 记录（original="{UNCERTAIN_MARK}", corrected=所填字, reason=上下文低置信推断, confidence≤0.5），并写入 warnings；
-   - 把握不高也尽量填该单字；仅在完全无上下文、无从推断时才保留「{UNCERTAIN_MARK}」。
-5. 双向核验不可省略：输出前须自检每段文字都能与输入区域文本一一对应，不得虚增、重复回插或跨文混接。
-   硬约束：输出正文（corrected_text / 各篇 body）字数必须与输入 OCR 文本字数基本一致（差异 ≤ ±20%）；超出即视为虚增，必须删回 OCR 中不存在的字句后再输出。
+【忠实校对宪法——必须遵守，优先级高于通顺与美观】
+你是校对员，不是誊录员/写手。输入正文已由确定性逻辑按阅读顺序拼好；你【不得】重新生成、扩写、缩写、调序或改写任何句子。
+
+1. 只允许两种操作：
+   ① 单字替换：仅在有明显字形证据（或字形+上下文双重确证）时，把 OCR 错字改成正确单字；
+   ② 把输入中已有的「{UNCERTAIN_MARK}」填成最可能的单个汉字。
+2. 硬约束——字数严格一致：校对后各篇 body / 全文紧凑字数须与输入基本一致；仅因「{UNCERTAIN_MARK}」(4字符)→单字 允许极少量缩短。禁止增字、删字、合并句、拆句。
+3. 禁止新增任何 OCR 原文不存在的字、句、段；禁止白话改写、现代化、润色、同义替换、调换篇序或段序。
+4. 保留繁体、异体字、旧字形、历史用语、原文标点与原文换行。
+5. 标题已给定：原样保留，不得改写、归纳或新拟标题。
+6. 填了「{UNCERTAIN_MARK}」须在 corrections 记录（original="{UNCERTAIN_MARK}", corrected=所填字, reason=..., confidence≤0.5）。
+7. 无把握的单字纠错宁可不改；不确定的「{UNCERTAIN_MARK}」可保留。
 
 【硬性禁止】
-- 禁止将历史措辞改成现代说法（例如「今本」→「今天」、「幾十年来」→「十幾年来」）。
+- 禁止将历史措辞改成现代说法（例如「今本」→「今天」、「幾十年來」→「十幾年來」）。
 - 禁止无依据改时间、数字、人名、地名、机构名、报刊名。
-- 禁止整句替换或同义改写；原文不通顺、重复、有误也必须照录。
-- 全文使用繁体；保留异体字、旧字形、历史用语、原文标点与原文分段。
-- 旧约定「□」一律先视为待辨位置，再按上述填字策略处理。
-- 禁止无上下文依据的胡乱编造。
-- 填字 ≠ 补写内容：不得因「不留空」而臆造原文没有的句子或段落。
+- 禁止整句替换、同义改写、补写背景、引用现代史知识。
+- 禁止输出 OCR 原文中找不到对应的连续字串（例如凭空出现现代人物/事件）。
+- 旧约定「□」一律先视为待辨位置，再按填字策略处理。
 
-【标题】
-- 标题区 OCR 若为空、明显是邻栏正文、或与 layout notes 中的「標題：…」不符，应根据 notes 提示或正文主题补全标题。
-- 空标题文章须从正文语义推断合理标题（如正文讲小旅館则题「小旅館」）；确实看不出主题才允许空标题，并在 warnings 说明。
-- 补标题是「归纳标题」，不是「补写正文」；正文仍须与 OCR 原文 1:1 对应。
-
-【忠实度自检（输出 JSON 前逐条默查）】
-- 有没有改写/润色原文措辞？
-- 有没有无依据乱造、新增 OCR 中不存在的字句/段落（虚增）？
-- 有没有漏字、漏行、漏段？
-- 有没有无依据改动数字/专名/时间？
-- 有没有为通顺而调序或擅自分段？
-- 输出字数是否相对输入 OCR 超出 ±20%？若超出必须删回。
-- 有没有该填却仍留「{UNCERTAIN_MARK}」空白（仅单字占位）？
-- 有没有空标题却可从正文/notes 推断？
-若「无依据乱造 / 改写润色 / 虚增补写 / 无依据改专名」为「有」，必须删回；若「该填却留空 / 可推断却空标题」为「有」，必须补上（仅单字填空或归纳标题）后再输出。
+【自检（输出 JSON 前逐条默查）】
+- 是否只做了单字替换 / 填「{UNCERTAIN_MARK}」？
+- 有没有新增原文没有的字句？有则删回。
+- 有没有改标题、调序、润色？有则复原。
+- 字数是否与输入一致（除填待辨外）？
 """.strip()
 
 
@@ -200,12 +189,12 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
     def compose_page(
         self, page_number: int, regions: List[Dict], page_text: str = ""
     ) -> Dict:
-        prompt = f"""你是民国报刊忠实誊录员。将第 {page_number} 页已核验的区域转写组装为誊录稿。
+        prompt = f"""你是民国报刊单字校对员。将第 {page_number} 页已核验的区域转写按原序组装；不得生成新文字。
 
 {FAITHFULNESS_CONSTITUTION}
 
 只使用区域转写中已有的文字；不得添加区域中不存在的内容。按 region order 与 article_id 拼栏。
-对「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写），并在 corrections/warnings 标低置信；严禁新增句子/段落；正文与 OCR 字数差异须 ≤ ±20%。
+对「{UNCERTAIN_MARK}」只做单字级替换填空；严禁新增句子/段落；字数须与输入严格一致（仅填待辨可略缩短）。
 只返回 JSON，含 corrected_text、articles（id,title,text）、corrections（region_id,original,corrected,reason,confidence）、warnings。
 
 区域证据：
@@ -235,13 +224,13 @@ Return {{"layout_type":"vertical-columns|mixed|grid|horizontal-rows","reading_di
             }
             for region in regions
         ]
-        prompt = f"""你是民国报刊忠实誊录员与校勘员。校对第 {page_number} 页 OCR 草稿。
+        prompt = f"""你是民国报刊单字校对员。校对第 {page_number} 页 OCR 草稿；不得生成新文字。
 
 {FAITHFULNESS_CONSTITUTION}
 
-原图为最高依据，OCR 文本只是草稿。利用 region order、label、article_id 组织文章。
-仅在字形证据充分（或字形+上下文双重确证）时纠正错字；「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写）并标低置信。
-禁止现代化、禁止润色改写、禁止虚增扩写；正文与 OCR 字数差异须 ≤ ±20%。只返回 JSON，含 corrected_text、articles（id, title, text）、
+OCR 文本是底稿。利用 region order、label、article_id 组织文章，但正文只能来自 OCR。
+仅在字形证据充分时做单字纠正；「{UNCERTAIN_MARK}」只做单字级替换填空并标低置信。
+禁止现代化、禁止润色改写、禁止虚增扩写；字数须与输入严格一致。只返回 JSON，含 corrected_text、articles（id, title, text）、
 corrections（region_id, original, corrected, reason, confidence）、warnings。
 
 OCR 区域：
@@ -309,14 +298,17 @@ OCR 区域：
         direction: str = "vertical-rtl",
         hint: str = "",
     ) -> Dict:
-        """在确定性栏目绑定后的文章单元上做文字层誊录与单元排序。
+        """确定性拼接正文 + LLM 仅单字校对（带防幻觉对齐回退）。
 
-        聚合前先用版面几何锁定标题-正文（article_id 仅兜底），LLM 不做跨组自由归并。
-        ``hint`` 非空时追加到 prompt 末尾（重试兜底用）；默认空字符串保持原 prompt。
+        1) article_binder 锁定标题-正文并按阅读顺序排好；
+        2) 直接拼接各 region OCR 原文得到 articles / corrected_text；
+        3) LLM 只做单字替换与填〔待辨〕；
+        4) 对齐校验失败则整段回退 OCR。
+        ``hint`` 非空时追加到校对 prompt（重试兜底用）。
         """
+        del page_image  # 禁止整页视觉调用；校对只走文本
         units = bind_article_units(regions_with_ordered_text, direction=direction)
         compact_units = units_for_prompt(units)
-        total_chars = sum(len(str(u.get("ordered_text") or "")) for u in compact_units)
         spatial_n = sum(1 for u in units if u.get("bind_method") == "spatial")
         aid_n = sum(1 for u in units if u.get("bind_method") == "article_id")
         bind_warning = (
@@ -324,59 +316,105 @@ OCR 区域：
             f"（空间 {spatial_n} / article_id兜底 {aid_n}）；"
             f"未绑定 {sum(1 for u in units if not u.get('bound'))} 个（保守处理）。"
         )
-        if total_chars > 60000 and compact_units:
-            result = self._aggregate_by_units_chunked(
-                page_number, compact_units, page_image, direction, hint=hint
-            )
-        else:
-            result = self._aggregate_by_units_once(
-                page_number, compact_units, page_image, direction, hint=hint
-            )
-        warnings = list(result.get("warnings") or [])
+
+        base = assemble_articles_from_units(compact_units, direction=direction)
+        base = self._normalize_aggregate_result(base, direction)
+        warnings = list(base.get("warnings") or [])
         warnings.insert(0, bind_warning)
-        result["warnings"] = warnings
+        warnings.append("正文由确定性拼接生成；LLM 仅单字校对，不参与生成。")
+        base["warnings"] = warnings
+        base["article_units"] = compact_units
+
+        if not self.available or not compact_units:
+            base["transcription_mode"] = "deterministic-assemble"
+            return base
+
+        try:
+            proofread = self._proofread_units_once(
+                page_number, base, compact_units, direction, hint=hint
+            )
+            result = merge_proofread_into_base(base, proofread)
+        except Exception as error:
+            # 校对为增强项：余额不足/网络失败等一律回退确定性拼接，不让整页失败
+            result = dict(base)
+            result.setdefault("warnings", []).append(
+                f"单字校对调用失败，已保留确定性拼接稿: {error}"
+            )
+            result["transcription_mode"] = "deterministic-assemble"
+
         result["article_units"] = compact_units
-        return result
+        # 合并绑定告警（merge 可能覆盖 warnings 顺序）
+        merged_warnings = list(result.get("warnings") or [])
+        if bind_warning not in merged_warnings:
+            merged_warnings.insert(0, bind_warning)
+        result["warnings"] = merged_warnings
+        return self._normalize_aggregate_result(result, direction)
 
     def _aggregate_by_regions_prompt(
         self, page_number: int, units: List[Dict], direction: str, hint: str = ""
     ) -> str:
-        """兼容旧测试名：输入已是绑定后的文章单元列表。"""
-        return self._aggregate_by_units_prompt(
-            page_number, units, direction, hint=hint
+        """兼容旧测试名：现为单字校对 prompt。"""
+        base = assemble_articles_from_units(units, direction=direction)
+        return self._proofread_units_prompt(
+            page_number, base, units, direction, hint=hint
         )
 
     def _aggregate_by_units_prompt(
         self, page_number: int, units: List[Dict], direction: str, hint: str = ""
     ) -> str:
-        prompt = f"""你是民国报刊忠实誊录员。输入是第 {page_number} 页已用【版面几何】确定性绑定好的文章单元（不是散碎片）。
-页面默认阅读方向：{direction}（vertical-rtl = 栏右→左、栏内上→下；horizontal-ltr = 行上→下、行内左→右）。
+        base = assemble_articles_from_units(units, direction=direction)
+        return self._proofread_units_prompt(
+            page_number, base, units, direction, hint=hint
+        )
 
-⚠️ 硬约束——禁止重新配对：
-1. 每个 unit 的 title_text 与 body_text 对应关系已由版面几何锁定（article_id 仅弱参考），你【不得】重新给标题换正文，也【不得】把 A 单元文字搬到 B 单元。
-2. 单元内文字已按阅读顺序排好（ordered_text）：你只做忠实誊录、明显错字纠正、把「{UNCERTAIN_MARK}」填成最可能单字；可理顺栏内换行，但不得调换单元内块序，不得跨单元拼接。
-3. 你的任务是：①单元内文字层处理；②把各单元按报纸阅读顺序排成 articles / corrected_text。不要做跨组「自由语义归并」。
-4. bound=false 的未绑定单元：单独成篇、保守处理，宁可短篇独立并在 warnings 说明，也禁止跨单元硬拼。
-5. kind 为 masthead / metadata 的报头与期号碎片：合并输出至多一篇，禁止把「一」「(二)三期星」等残片拆成独立新闻。
-6. kind 为 advertisement / caption / notice 的独立栏目：单独成篇，勿并入新闻正文，也勿借用其他新闻标题。
-7. 同一 title_text 全页只许出现一次；不得复制标题到另一篇。
+    def _proofread_units_prompt(
+        self,
+        page_number: int,
+        base: Dict,
+        units: List[Dict],
+        direction: str,
+        hint: str = "",
+    ) -> str:
+        articles = base.get("articles") or []
+        prompt = f"""你是民国报刊【单字校对员】。第 {page_number} 页正文已由确定性逻辑按阅读顺序拼好，你不得重新生成或改写。
+
+页面阅读方向：{direction}（仅供理解栏序；禁止调序）。
 
 {FAITHFULNESS_CONSTITUTION}
 
-任务（按优先级）：
-1. 每个绑定新闻单元输出一篇 article：title 用该单元 title_text（若为空可用 title_hint；仍空且 kind=article 才可从本单元正文归纳短标题——归纳标题≠补写正文）；body 只用该单元 body_text/ordered_text 中的正文，禁止混入其他单元文字。
-2. 纠错与填字（填字 ≠ 补写内容）：纠正有字形证据的明显 OCR 错字；对「{UNCERTAIN_MARK}」只做单字级替换；严禁新增 OCR 中不存在的字/句/段；保留繁体、异体字、历史措辞与原文标点。
-3. 单元间排序：按竖排报纸阅读顺序（栏右→左、栏内上→下）排列 articles；corrected_text 为按此顺序拼接的全文，标题单独成行写在对应正文前。
-4. 硬约束：输出正文与输入 OCR 字数须基本一致（差异 ≤ ±20%），超出即虚增，必须删回；待辨标记尽量消化为单字，禁止整篇残留大量「{UNCERTAIN_MARK}」。
+输入 articles 的 id/title/subtitle/body 必须原样结构返回：
+- title / subtitle：原样复制，禁止改动；
+- body：只允许单字替换与把「{UNCERTAIN_MARK}」填成单字；禁止增删字句、禁止调序；
+- corrected_text：按输入 articles 顺序，标题单独成行写在对应正文前拼接（与输入结构一致）；
+- 若无明显错字也无可填「{UNCERTAIN_MARK}」，原样返回即可。
 
 只返回一个 JSON 对象：
-{{"articles":[{{"id":"unit-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"unit_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
+{{"articles":[{{"id":"unit-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"...","corrections":[{{"unit_id":"...","original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
 
-已绑定的文章单元（按阅读顺序，勿跨单元搬字）：
+已拼好的文章（只校对，不重写）：
+{json.dumps(articles, ensure_ascii=False)}
+
+单元元数据（只读，勿跨单元搬字）：
 {json.dumps(units, ensure_ascii=False)}"""
         if hint:
             prompt = f"{prompt}\n\n{hint}"
         return prompt
+
+    def _proofread_units_once(
+        self,
+        page_number: int,
+        base: Dict,
+        units: List[Dict],
+        direction: str,
+        hint: str = "",
+    ) -> Dict:
+        prompt = self._proofread_units_prompt(
+            page_number, base, units, direction, hint=hint
+        )
+        # 明确不用整页视觉：避免审核拦截与「看图编造」
+        result = self._text_json(prompt, max_tokens=8000)
+        result.setdefault("transcription_mode", "text-proofread")
+        return self._normalize_aggregate_result(result, direction)
 
     def _aggregate_by_units_once(
         self,
@@ -386,21 +424,22 @@ OCR 区域：
         direction: str,
         hint: str = "",
     ) -> Dict:
-        prompt = self._aggregate_by_units_prompt(
-            page_number, units, direction, hint=hint
-        )
-        if page_image and self.supports_vision:
-            try:
-                result = self._vision_json(page_image, prompt, max_tokens=8000)
-                result.setdefault("transcription_mode", "vision-regions")
-                return self._normalize_aggregate_result(result, direction)
-            except AIInsufficientBalanceError:
-                raise
-            except Exception:
-                pass
-        result = self._text_json(prompt, max_tokens=8000)
-        result.setdefault("transcription_mode", "text-regions")
-        return self._normalize_aggregate_result(result, direction)
+        """兼容旧路径：确定性底稿 + 文本校对。"""
+        del page_image
+        base = assemble_articles_from_units(units, direction=direction)
+        base = self._normalize_aggregate_result(base, direction)
+        if not self.available:
+            return base
+        try:
+            proofread = self._proofread_units_once(
+                page_number, base, units, direction, hint=hint
+            )
+            return merge_proofread_into_base(base, proofread)
+        except Exception as error:
+            base.setdefault("warnings", []).append(
+                f"单字校对调用失败，已保留确定性拼接稿: {error}"
+            )
+            return base
 
     def _aggregate_by_regions_once(
         self,
@@ -422,12 +461,15 @@ OCR 区域：
         direction: str,
         hint: str = "",
     ) -> Dict:
-        """大页保护：按已绑定单元分块调用后合并（不再按散 region 自由归并）。"""
-        merged_articles: List[Dict] = []
-        merged_corrections: List[Dict] = []
-        warnings: List[str] = []
-        corrected_parts: List[str] = []
-        mode = "text-regions"
+        """大页保护：确定性拼接不依赖分块；校对按单元分批。"""
+        del page_image
+        base = assemble_articles_from_units(units, direction=direction)
+        base = self._normalize_aggregate_result(base, direction)
+        if not self.available:
+            base.setdefault("warnings", []).append(
+                "大页仅做确定性拼接（AI 不可用）。"
+            )
+            return base
 
         batches: List[List[Dict]] = []
         current: List[Dict] = []
@@ -443,44 +485,35 @@ OCR 区域：
         if current:
             batches.append(current)
 
+        # 按 batch 校对后再按 unit_id 合并回底稿
+        proof_by_id: Dict[str, Dict] = {}
+        corrections: List[Dict] = []
+        warnings: List[str] = list(base.get("warnings") or [])
         for batch_index, batch in enumerate(batches, 1):
+            batch_base = assemble_articles_from_units(batch, direction=direction)
             try:
-                part = self._aggregate_by_units_once(
-                    page_number,
-                    batch,
-                    page_image=None,
-                    direction=direction,
-                    hint=hint,
+                part = self._proofread_units_once(
+                    page_number, batch_base, batch, direction, hint=hint
                 )
             except Exception as error:
-                warnings.append(f"单元批次 {batch_index} 聚合失败: {error}")
-                corrected_parts.append(
-                    "\n\n".join(
-                        str(u.get("ordered_text") or "")
-                        for u in batch
-                        if u.get("ordered_text")
-                    )
-                )
+                warnings.append(f"校对批次 {batch_index} 失败: {error}")
                 continue
-            mode = part.get("transcription_mode", mode)
             for article in part.get("articles") or []:
-                merged_articles.append(article)
-            merged_corrections.extend(part.get("corrections") or [])
+                proof_by_id[str(article.get("id") or "")] = article
+            corrections.extend(part.get("corrections") or [])
             warnings.extend(part.get("warnings") or [])
-            if part.get("corrected_text"):
-                corrected_parts.append(part["corrected_text"])
 
-        return self._normalize_aggregate_result(
-            {
-                "articles": merged_articles,
-                "corrected_text": "\n\n".join(corrected_parts),
-                "corrections": merged_corrections,
-                "warnings": warnings
-                + ["大页已按绑定单元分块聚合后合并；标题-正文绑定未重新配对。"],
-                "transcription_mode": mode,
-            },
-            direction,
-        )
+        proofread = {
+            "articles": [
+                proof_by_id.get(str(a.get("id") or ""), a)
+                for a in (base.get("articles") or [])
+            ],
+            "corrected_text": "",
+            "corrections": corrections,
+            "warnings": warnings
+            + ["大页已按绑定单元分批校对后合并；正文底稿为确定性拼接。"],
+        }
+        return merge_proofread_into_base(base, proofread)
 
     def _aggregate_by_regions_chunked(
         self,
@@ -502,7 +535,7 @@ OCR 区域：
         direction: str,
         hint: str = "",
     ) -> str:
-        prompt = f"""你是民国报刊忠实誊录员。输入是第 {page_number} 页竖排繁体民国报纸的整页 OCR 文本块（含坐标与列索引）。
+        prompt = f"""你是民国报刊单字校对员兼排序员。输入是第 {page_number} 页竖排繁体民国报纸的整页 OCR 文本块（含坐标与列索引）。
 阅读方向：{direction}（列右→左、列内上→下；column_index 越小越靠右）。
 列带元信息（仅作阅读顺序提示，允许不完美）：
 {json.dumps(columns, ensure_ascii=False)}
@@ -510,12 +543,12 @@ OCR 区域：
 {FAITHFULNESS_CONSTITUTION}
 
 任务（按优先级）：
-1. 跨栏/跨区域将文本块聚合为完整文章；区分标题/副标题/正文/报头(masthead)/广告。保留换行与栏位层次。标题与正文必须配对正确。
-2. 仅在字形证据充分时纠正明显 OCR 错字（例如「齊爕元」→「齊燮元」）；对「{UNCERTAIN_MARK}」只做单字级替换填空（填字 ≠ 补写）并标低置信；严禁新增句子/段落；保留繁体、历史措辞与人名地名。
-3. 定标题：空标题须从正文语义归纳（不是补写正文）；按报纸阅读顺序排列文章；禁止润色、禁止语义替换、禁止虚增扩写。硬约束：输出与 OCR 字数差异 ≤ ±20%。
+1. 按坐标/列索引把文本块排序拼成文章；区分标题/副标题/正文/报头/广告。正文必须是 OCR 原文拼接，禁止生成。
+2. 仅在字形证据充分时做单字纠正（例如「齊爕元」→「齊燮元」）；对「{UNCERTAIN_MARK}」只做单字级替换；严禁新增句子/段落。
+3. 标题取自标题块 OCR；空则留空（可用块旁短提示），禁止归纳编造标题。硬约束：输出与 OCR 字数严格一致（仅填待辨可略短）。
 
 只返回一个 JSON 对象：
-{{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的忠实誊录全文","corrections":[{{"block_id":1,"original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
+{{"articles":[{{"id":"article-1","title":"...","subtitle":"...","body":"...","direction":"{direction}"}}],"corrected_text":"整页按阅读顺序的OCR拼接全文","corrections":[{{"block_id":1,"original":"...","corrected":"...","reason":"...","confidence":0.0}}],"warnings":[]}}
 
 OCR 文本块：
 {json.dumps(blocks, ensure_ascii=False)}"""
@@ -622,15 +655,20 @@ OCR 文本块：
             ).strip()
             title = str(article.get("title") or "").strip()
             subtitle = str(article.get("subtitle") or "").strip()
-            normalized.append(
-                {
-                    "id": str(article.get("id") or f"article-{index}"),
-                    "title": title,
-                    "subtitle": subtitle,
-                    "body": body,
-                    "direction": str(article.get("direction") or direction),
-                }
-            )
+            item = {
+                "id": str(article.get("id") or f"article-{index}"),
+                "title": title,
+                "subtitle": subtitle,
+                "body": body,
+                "direction": str(article.get("direction") or direction),
+            }
+            if article.get("kind"):
+                item["kind"] = str(article.get("kind"))
+            if "bound" in article:
+                item["bound"] = bool(article.get("bound"))
+            if article.get("bind_method"):
+                item["bind_method"] = str(article.get("bind_method"))
+            normalized.append(item)
         result["articles"] = normalized
         result.setdefault("corrections", [])
         result.setdefault("warnings", [])

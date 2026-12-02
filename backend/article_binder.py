@@ -1,7 +1,7 @@
 """确定性栏目绑定：聚合前用版面几何锁定标题-正文单元。
 
 优先级：空间紧邻为主，article_id 仅作弱参考/兜底。
-LLM 只做单元内文字衔接与单元间排序，不做跨组自由归并。
+正文由绑定单元按阅读顺序确定性拼接；LLM 不做跨组归并，也不生成正文。
 """
 
 from __future__ import annotations
@@ -231,53 +231,178 @@ def _y_band_compatible(
 # 标题关键词 → 正文应出现的线索（空间分接近时作弱亲和度）
 _CONTENT_HINTS: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
     (
-        ("請命", "请命", "兒童", "孩童", "災童", "灾童"),
-        ("無家可歸", "无家可归", "災難", "灾难", "逃難", "逃难", "痛苦", "兒童", "孩童", "青年會", "青年会", "喪", "丧"),
+        ("請命", "请命", "兒童", "孩童", "災童", "灾童", "童子軍", "童子军", "童軍", "童军"),
+        (
+            "無家可歸",
+            "无家可归",
+            "災難",
+            "灾难",
+            "逃難",
+            "逃难",
+            "痛苦",
+            "兒童",
+            "孩童",
+            "青年會",
+            "青年会",
+            "喪",
+            "丧",
+            "教育班",
+            "童軍",
+            "童军",
+            "同胞",
+            "維持",
+            "维持",
+            "開設",
+            "开设",
+        ),
     ),
     (
         ("北平", "新組織", "新组织"),
-        ("臨時", "临时", "南京", "條約", "条约", "友好", "王克敏", "政府", "新政"),
+        ("臨時", "临时", "南京", "條約", "条约", "王克敏", "政府", "新政", "失守", "湯爾和", "汤尔和"),
     ),
     (
         ("申報", "申报", "申邦", "由報", "停刊", "停版", "停刑", "專刊"),
-        ("停刊", "停版", "停刑", "大公報", "大公报", "上海版", "報稿", "老報"),
+        ("停刊", "停版", "停刑", "大公報", "大公报", "上海版", "報稿", "老報", "夕刊", "通告"),
     ),
     (
         ("徽州", "四通"),
-        ("公路", "屯溪", "歙", "休寧", "休宁", "婺源", "交通"),
+        ("公路", "屯溪", "歙", "休寧", "休宁", "婺源", "交通", "杭徽"),
     ),
     (
-        ("金華", "金华"),
-        ("金華", "金华", "浙贛", "浙赣", "杭州"),
+        ("金華", "金华", "金華宴", "金华宴"),
+        ("金華", "金华", "浙贛", "浙赣", "杭州", "安靜", "安静", "交通"),
+    ),
+    (
+        ("返鄉", "返乡", "運動會", "运动会", "墾殖", "垦殖"),
+        (
+            "返鄉",
+            "返乡",
+            "給假",
+            "给假",
+            "回家",
+            "人員",
+            "人员",
+            "乘",
+            "路車",
+            "路车",
+            "開路",
+            "开路",
+            "杭州",
+            "金華",
+            "金华",
+            "籌備",
+            "筹备",
+        ),
     ),
     (
         ("旅館", "旅馆"),
-        ("旅館", "旅馆", "房金", "客"),
+        ("旅館", "旅馆", "房金", "行李", "客", "設備", "设备", "旅"),
+    ),
+    (
+        ("六輪", "九班", "本周", "本週"),
+        ("班", "輪", "轮", "車", "车", "週", "周"),
     ),
 )
 
 
-def _content_affinity_delta(title: Dict, body: Dict) -> float:
-    """空间分接近时的弱内容亲和：匹配则降分，明显错配则加分。"""
+def _strip_leading_title_echoes(
+    body_text: str, title_texts: Sequence[str]
+) -> str:
+    """去掉正文开头被 OCR 吸进去的标题回声，避免亲和度误判。"""
+    text = str(body_text or "")
+    if not text:
+        return text
+    # 多轮：长短标题都可能粘在段首
+    for _ in range(3):
+        stripped = False
+        for title in sorted(
+            (str(t or "").strip() for t in title_texts),
+            key=len,
+            reverse=True,
+        ):
+            if len(title) < 2:
+                continue
+            if text.startswith(title):
+                text = text[len(title) :].lstrip(" ：:，,。．、")
+                stripped = True
+                break
+            nt = _norm_title_key(title)
+            nb = _norm_title_key(text)
+            if nt and nb.startswith(nt) and len(nt) >= 2:
+                # 按原文字符推进到归一化前缀之后
+                kept = []
+                norm_pos = 0
+                for ch in text:
+                    if norm_pos < len(nt) and _norm_title_key(ch):
+                        if _norm_title_key(ch) == nt[norm_pos]:
+                            norm_pos += 1
+                            continue
+                        break
+                    if norm_pos >= len(nt):
+                        kept.append(ch)
+                    elif not _norm_title_key(ch):
+                        # 标题内空白/标点，跳过
+                        continue
+                    else:
+                        break
+                if norm_pos >= len(nt):
+                    text = "".join(kept).lstrip(" ：:，,。．、")
+                    stripped = True
+                    break
+        if not stripped:
+            break
+    return text
+
+
+def _content_affinity_delta(
+    title: Dict,
+    body: Dict,
+    *,
+    page_titles: Optional[Sequence[str]] = None,
+    body_text_override: Optional[str] = None,
+) -> float:
+    """弱内容亲和：匹配则降分（更好），明显错配则加分。"""
     title_text = _region_text(title)
-    body_text = _region_text(body)
+    raw_body = (
+        body_text_override
+        if body_text_override is not None
+        else _region_text(body)
+    )
+    titles_for_strip = list(page_titles or [])
+    if title_text and title_text not in titles_for_strip:
+        titles_for_strip.append(title_text)
+    body_text = _strip_leading_title_echoes(raw_body, titles_for_strip)
     delta = 0.0
 
-    # 正文自带其他标题字样（如正文含「請命書」却绑到「停刊」题）
+    matched: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
+    for title_keys, body_keys in _CONTENT_HINTS:
+        if any(k in title_text for k in title_keys):
+            matched = (title_keys, body_keys)
+            break
+
+    # 正文粘了「其他篇」的标题标记才罚；本篇 body_keys 里的共享词（金華/杭州）不罚
+    own_body_keys = set(matched[1]) if matched else set()
     for title_keys, _body_keys in _CONTENT_HINTS:
-        if any(k in body_text for k in title_keys) and not any(
+        if matched and title_keys == matched[0]:
+            continue
+        markers = [
+            k
+            for k in title_keys
+            if len(k) >= 2 and k not in own_body_keys
+        ]
+        if any(k in body_text for k in markers) and not any(
             k in title_text for k in title_keys
         ):
             delta += 0.06
+            break
 
-    for title_keys, body_keys in _CONTENT_HINTS:
-        if not any(k in title_text for k in title_keys):
-            continue
-        hit = any(k in body_text for k in body_keys) or any(
-            k in body_text for k in title_keys
+    if matched:
+        title_keys, body_keys = matched
+        hits = sum(1 for k in body_keys if k in body_text) + sum(
+            1 for k in title_keys if k in body_text
         )
-        if hit:
-            delta -= 0.04
+        if hits:
+            delta -= 0.04 + 0.02 * min(3, hits - 1)
         else:
             for other_t, other_b in _CONTENT_HINTS:
                 if other_t == title_keys:
@@ -287,7 +412,11 @@ def _content_affinity_delta(title: Dict, body: Dict) -> float:
                 ):
                     delta += 0.05
                     break
-        break
+    else:
+        nb = _norm_title_key(body_text)
+        nt = _norm_title_key(title_text)
+        if nb and nt and (nb == nt or nb in nt or nt in nb) and len(nb) <= 12:
+            delta += 0.08
     return delta
 
 
@@ -304,6 +433,137 @@ def _text_quality_penalty(title: Dict, body: Dict) -> float:
         score += 0.12
     score += _content_affinity_delta(title, body)
     return score
+
+
+def _looks_like_title_text(text: str) -> bool:
+    """误标为 body 的短标题（如「小旅館」）。过长易把短正文误升为题。"""
+    t = re.sub(r"[\s\u3000　]+", "", text or "")
+    if not t or len(t) < 2 or len(t) > 8:
+        return False
+    if _cjk_len(t) < max(2, int(len(t) * 0.8)):
+        return False
+    if re.search(r"[。！？?!；;，,、：:]", text or ""):
+        return False
+    # 测试/泛化短句、正文口吻，禁止升为标题
+    if re.search(
+        r"(文字|正文|內容|内容|消息|報導|报道|聲明|声明|本報|本报)",
+        t,
+    ):
+        return False
+    # 含谓语/处所等，更像短句正文
+    if re.search(r"[是在有於于將将已之為为]$", t):
+        return False
+    if re.search(r"(處|处|昨|已|將|将|設|设|報於|报于)", t):
+        return False
+    return True
+
+
+def _promote_mislabeled_titles(regions: Sequence[Dict]) -> List[Dict]:
+    """把明显是标题的短 body 提升为 title。"""
+    out: List[Dict] = []
+    for region in regions:
+        if _label(region) in BODY_LABELS and _looks_like_title_text(
+            _region_text(region)
+        ):
+            promoted = dict(region)
+            promoted["label"] = "title"
+            promoted["_promoted_from_body"] = True
+            out.append(promoted)
+        else:
+            out.append(region)
+    return out
+
+
+_MIXED_TOPIC_LEFT = ("停刊", "停版", "通告", "夕刊", "報稿", "报稿")
+_MIXED_TOPIC_RIGHT = (
+    "給假",
+    "给假",
+    "回家",
+    "開路",
+    "开路",
+    "請處",
+    "请处",
+    "兵員",
+    "兵员",
+    "乘車",
+    "乘车",
+    "路車",
+    "路车",
+)
+
+
+def _split_mixed_topic_paragraph(text: str) -> List[str]:
+    """停刊通告与返乡人员挤在同一 OCR 段时，按主题标记切开。"""
+    if len(text) < 40:
+        return [text]
+    has_left = any(m in text for m in _MIXED_TOPIC_LEFT)
+    has_right = any(m in text for m in _MIXED_TOPIC_RIGHT)
+    if not (has_left and has_right):
+        return [text]
+    # 取最靠前的返乡类标记，尽量把「請處兵員…開路」一并划到返乡段
+    candidates: List[int] = []
+    for marker in _MIXED_TOPIC_RIGHT:
+        idx = text.find(marker)
+        if idx > 8:
+            candidates.append(idx)
+    if not candidates:
+        return [text]
+    idx = min(candidates)
+    cut = idx
+    for j in range(idx - 1, max(0, idx - 24), -1):
+        if text[j] in "，,、；;。":
+            cut = j + 1
+            break
+    if cut <= 0:
+        return [text]
+    left, right = text[:cut].strip(), text[cut:].strip()
+    if left and right and len(left) >= 8 and len(right) >= 8:
+        return [left, right]
+    return [text]
+
+
+def _split_body_paragraphs(text: str) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in re.split(r"\n+", raw) if p.strip()]
+    if not parts:
+        parts = [raw]
+    refined: List[str] = []
+    for part in parts:
+        # 长句按句号切开，便于停刊/返乡等混栏重绑
+        if len(part) >= 48 and re.search(r"[。！？]", part):
+            chunks = [
+                s.strip()
+                for s in re.split(r"(?<=[。！？])", part)
+                if s.strip()
+            ]
+            seeds = chunks or [part]
+        else:
+            seeds = [part]
+        for seed in seeds:
+            refined.extend(_split_mixed_topic_paragraph(seed))
+    return refined
+
+
+def _virtual_body_region(source: Dict, text: str, suffix: str) -> Dict:
+    """同一 bbox 上的段落切片，便于按内容重绑且不丢 OCR 原文。"""
+    virtual = dict(source)
+    base_id = _region_id(source) or "body"
+    virtual["region_id"] = f"{base_id}::{suffix}"
+    virtual["raw_text"] = text
+    virtual["final_region_text"] = text
+    virtual["text"] = text
+    virtual["_virtual_paragraph"] = True
+    virtual["_source_region_id"] = base_id
+    return virtual
+
+
+def _strip_title_prefix_from_body(title_text: str, body_text: str) -> str:
+    """正文若以本篇标题开头，去掉回声（仍是 OCR 子集）。"""
+    if not title_text or not body_text:
+        return body_text
+    return _strip_leading_title_echoes(body_text, [title_text])
 
 
 def _spatial_body_score(
@@ -487,6 +747,13 @@ def _compact_unit(
     )
     body_parts = [_region_text(r) for r in body_regions if _region_text(r)]
     body_text = "\n".join(body_parts)
+    if title_text and body_text:
+        # 逐段去掉段首标题回声，避免「标题+正文」粘连重复
+        cleaned_parts = [
+            _strip_title_prefix_from_body(title_text, part) or part
+            for part in body_parts
+        ]
+        body_text = "\n".join(p for p in cleaned_parts if p)
     extra_text = "\n".join(
         t for t in (_region_text(r) for r in extra_regions) if t
     )
@@ -596,6 +863,273 @@ def _promote_fragments(regions: Sequence[Dict]) -> Tuple[List[Dict], List[Dict]]
     return normal, fragments
 
 
+def _redistribute_bodies_by_content(
+    units: List[Dict],
+    direction: str,
+    warnings: List[str],
+) -> List[Dict]:
+    """内容亲和重绑：把错配/混栏段落抢回正确标题；填充空正文标题。"""
+    articles = [
+        u
+        for u in units
+        if u.get("kind") == "article" and u.get("title_region")
+    ]
+    if len(articles) < 2:
+        return units
+
+    page_titles = [
+        _region_text(u["title_region"])
+        for u in articles
+        if _region_text(u.get("title_region") or {})
+    ]
+
+    # 收集 (owner_unit, paragraph_region)；含未绑定正文，避免错配段沦为 orphan
+    pieces: List[Tuple[Optional[Dict], Dict]] = []
+    unbound_units = [
+        u
+        for u in units
+        if u.get("kind") == "unbound"
+        and (u.get("body_regions") or u.get("extra_regions"))
+    ]
+
+    def _collect_pieces(owner: Optional[Dict], body: Dict) -> None:
+        paras = _split_body_paragraphs(_region_text(body))
+        if len(paras) <= 1:
+            pieces.append((owner, body))
+            return
+        for idx, para in enumerate(paras):
+            pieces.append((owner, _virtual_body_region(body, para, f"p{idx}")))
+
+    for unit in articles:
+        for body in list(unit.get("body_regions") or []):
+            _collect_pieces(unit, body)
+    for unit in unbound_units:
+        for body in list(unit.get("body_regions") or []):
+            _collect_pieces(None, body)
+        for extra in list(unit.get("extra_regions") or []):
+            if _label(extra) in BODY_LABELS or _is_soft_body_candidate(extra):
+                _collect_pieces(None, extra)
+
+    if not pieces:
+        return units
+
+    empty_ids = {
+        u["unit_id"]
+        for u in articles
+        if not (u.get("body_text") or "").strip()
+    }
+
+    def best_title_for(body: Dict) -> Tuple[Optional[Dict], float]:
+        scored: List[Tuple[float, int, Dict]] = []
+        for unit in articles:
+            aff = _content_affinity_delta(
+                unit["title_region"],
+                body,
+                page_titles=page_titles,
+            )
+            # 同分时优先填空正文标题
+            tie = 0 if unit["unit_id"] in empty_ids else 1
+            scored.append((aff, tie, unit))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        if not scored:
+            return None, 999.0
+        return scored[0][2], scored[0][0]
+
+    # 重分配
+    new_bodies: Dict[str, List[Dict]] = {
+        u["unit_id"]: [] for u in articles
+    }
+    moved = 0
+    for owner, body in pieces:
+        target, aff = best_title_for(body)
+        owner_aff = (
+            _content_affinity_delta(
+                owner["title_region"], body, page_titles=page_titles
+            )
+            if owner is not None
+            else 999.0
+        )
+        # 强亲和命中，或明显优于当前主人；空标题可放宽抢夺
+        take = False
+        empty_bonus = (
+            0.03
+            if target is not None and target["unit_id"] in empty_ids
+            else 0.0
+        )
+        if target is not None and aff <= -0.03:
+            if owner is None or target["unit_id"] != owner["unit_id"]:
+                if owner is None or aff <= owner_aff - 0.03 + empty_bonus:
+                    take = True
+            else:
+                take = True  # 留在原主
+        elif (
+            target is not None
+            and owner is not None
+            and target["unit_id"] != owner["unit_id"]
+            and aff <= owner_aff - 0.05 + empty_bonus
+        ):
+            take = True
+        elif (
+            target is not None
+            and owner is None
+            and aff <= -0.02
+        ):
+            take = True
+
+        if take and target is not None:
+            if owner is None or target["unit_id"] != owner.get("unit_id"):
+                moved += 1
+            # 绑定时去掉段首其它标题回声（OCR 子集）
+            text = _region_text(body)
+            cleaned = _strip_leading_title_echoes(text, page_titles)
+            if cleaned != text and cleaned:
+                body = dict(body)
+                body["raw_text"] = cleaned
+                body["final_region_text"] = cleaned
+                body["text"] = cleaned
+            new_bodies[target["unit_id"]].append(body)
+        elif owner is not None:
+            new_bodies[owner["unit_id"]].append(body)
+
+    if moved:
+        warnings.append(f"内容亲和重绑段落 {moved} 处")
+
+    # 写回文章；清空已被吸干的 unbound 正文
+    by_id = {u["unit_id"]: u for u in units}
+    for unit in articles:
+        bodies = _sort_regions(new_bodies.get(unit["unit_id"]) or [], direction)
+        method = unit.get("bind_method") or "spatial"
+        if bodies and method in {"unbound", "spatial_content"}:
+            method = "content_repair"
+        elif bodies and moved and method == "spatial":
+            # 可能被段落重绑过，保留 spatial 标记即可
+            pass
+        refreshed = _compact_unit(
+            unit_id=unit["unit_id"],
+            kind="article",
+            bound=bool(bodies) or bool(unit.get("subtitle_regions")),
+            title_region=unit.get("title_region"),
+            subtitle_regions=unit.get("subtitle_regions") or [],
+            body_regions=bodies,
+            extra_regions=[],
+            direction=direction,
+            bind_method=method if bodies else "unbound",
+        )
+        if not bodies and not (unit.get("subtitle_regions") or []):
+            refreshed["bound"] = False
+            refreshed["bind_method"] = "unbound"
+        by_id[unit["unit_id"]].update(refreshed)
+
+    # 未绑定单元：正文已被重绑则移除空壳
+    remaining_units: List[Dict] = []
+    for unit in units:
+        if unit.get("kind") != "unbound":
+            remaining_units.append(by_id.get(unit["unit_id"], unit))
+            continue
+        # 若其 body 已进入 pieces 重分配，则丢弃空 unbound
+        still_bodies = []
+        for body in list(unit.get("body_regions") or []):
+            bid = _region_id(body)
+            claimed = any(
+                _region_id(b) == bid or str(_region_id(b)).startswith(f"{bid}::")
+                for bodies in new_bodies.values()
+                for b in bodies
+            )
+            if not claimed:
+                still_bodies.append(body)
+        still_extras = list(unit.get("extra_regions") or [])
+        # extra 里被当正文吸走的也去掉
+        still_extras = [
+            e
+            for e in still_extras
+            if not any(
+                _region_id(e)
+                and (
+                    _region_id(b) == _region_id(e)
+                    or str(_region_id(b)).startswith(f"{_region_id(e)}::")
+                )
+                for bodies in new_bodies.values()
+                for b in bodies
+            )
+        ]
+        if not still_bodies and not still_extras and not (
+            unit.get("subtitle_regions") or []
+        ):
+            continue
+        remaining_units.append(
+            _compact_unit(
+                unit_id=unit["unit_id"],
+                kind="unbound",
+                bound=False,
+                title_region=unit.get("title_region"),
+                subtitle_regions=unit.get("subtitle_regions") or [],
+                body_regions=still_bodies,
+                extra_regions=still_extras,
+                direction=direction,
+                bind_method="unbound",
+            )
+        )
+    return remaining_units
+
+
+def _demote_empty_title_articles(
+    units: List[Dict],
+    direction: str,
+    warnings: List[str],
+) -> List[Dict]:
+    """有标题无正文：降级进 metadata，禁止留空壳文章。"""
+    kept: List[Dict] = []
+    orphan_titles: List[Dict] = []
+    for unit in units:
+        if unit.get("kind") != "article":
+            kept.append(unit)
+            continue
+        title = str(unit.get("title_text") or "").strip()
+        body = str(unit.get("body_text") or "").strip()
+        subtitle = str(unit.get("subtitle_text") or "").strip()
+        if title and not body and not subtitle:
+            warnings.append(f"空正文标题已降级: {title}")
+            if unit.get("title_region"):
+                orphan_titles.append(unit["title_region"])
+            continue
+        kept.append(unit)
+
+    if not orphan_titles:
+        return kept
+
+    meta = next((u for u in kept if u.get("kind") == "metadata"), None)
+    if meta is None:
+        kept.append(
+            _compact_unit(
+                unit_id="metadata-demoted",
+                kind="metadata",
+                bound=True,
+                title_region=None,
+                subtitle_regions=[],
+                body_regions=[],
+                extra_regions=orphan_titles,
+                direction=direction,
+                bind_method="empty_title_demote",
+            )
+        )
+    else:
+        merged = list(meta.get("regions") or []) + orphan_titles
+        meta.update(
+            _compact_unit(
+                unit_id=meta["unit_id"],
+                kind="metadata",
+                bound=True,
+                title_region=None,
+                subtitle_regions=[],
+                body_regions=[],
+                extra_regions=merged,
+                direction=direction,
+                bind_method=meta.get("bind_method") or "empty_title_demote",
+            )
+        )
+    return kept
+
+
 def bind_article_units(
     regions: Sequence[Dict],
     direction: str = "vertical-rtl",
@@ -605,11 +1139,13 @@ def bind_article_units(
     绑定优先级：
     1) 空间紧邻（竖排：标题右侧、正文紧邻其左且 y 带重叠）；
     2) 同 article_id 仅作找不到空间邻接时的兜底。
+    3) 弱内容亲和补绑 / 段落重分配；空正文标题降级。
     """
     regions = [dict(r) for r in (regions or []) if isinstance(r, dict)]
     if not regions:
         return []
 
+    regions = _promote_mislabeled_titles(regions)
     regions, early_frags = _promote_fragments(regions)
 
     used: Set[str] = set()
@@ -1272,7 +1808,11 @@ def bind_article_units(
             )
         )
 
-    # —— 6) 阅读顺序 ——
+    # —— 6) 内容亲和重绑（混栏段落/错配正文）+ 空标题降级 ——
+    units = _redistribute_bodies_by_content(units, direction, warnings)
+    units = _demote_empty_title_articles(units, direction, warnings)
+
+    # —— 7) 阅读顺序 ——
     units.sort(key=lambda u: _unit_reading_key(u, direction))
     if warnings:
         for unit in units:

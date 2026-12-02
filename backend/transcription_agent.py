@@ -16,14 +16,14 @@ from glyph_arbiter import GlyphArbiter, majority_vote
 MAX_AGENT_ROUNDS = 3
 
 # 誊录稿相对 OCR raw 的虚增/萎缩阈值（字符比）
-# 1.5：允许单字级〔待辨〕填空与轻微纠错，拦住 2x+ 虚增扩写。
-INFLATION_RATIO = 1.5
-DEFLATION_RATIO = 0.45
+# 确定性拼接后应 ≈1.0；仅允许〔待辨〕填字带来的极小差异。
+INFLATION_RATIO = 1.12
+DEFLATION_RATIO = 0.85
 
 INFLATION_REFURNACE_HINT = (
-    "【虚增回炉硬约束】你上一轮虚增了，请严格 1:1 对应 OCR 原文，"
-    "删除所有 OCR 中不存在的字句。填字只允许替换〔待辨〕单字占位符，"
-    "严禁新增句子/整段/扩写；输出正文与输入 OCR 字数差异须 ≤ ±20%。"
+    "【虚增回炉硬约束】你上一轮输出相对 OCR 虚增了。"
+    "只允许单字替换与填〔待辨〕；严禁新增任何 OCR 中不存在的字句；"
+    "字数须与输入严格一致；不要重写或扩写正文。"
 )
 
 
@@ -175,8 +175,7 @@ class TranscriptionAgent:
             check = None
 
         # 虚增检测：不依赖 coverage 是否完整。
-        # 历史回归：coverage 不完整时门控跳过，导致 3x+ 虚增漏检。
-        # 阈值 1.5：允许〔待辨〕单字填空，拦住大幅扩写。
+        # 确定性拼接后应 ≈1.0；阈值仅放行〔待辨〕填字级差异。
         if raw_compact and corr_compact:
             ratio = len(corr_compact) / max(1, len(raw_compact))
             if ratio > INFLATION_RATIO:
@@ -187,6 +186,22 @@ class TranscriptionAgent:
                 issues.append(
                     f"疑似漏字：誊录稿/OCR 字符比={ratio:.2f}<{DEFLATION_RATIO}"
                 )
+
+        # 防幻觉硬探针：誊录稿出现、OCR 原文没有的现代/窜入内容
+        # （细粒度对齐已在 proofread_guard 对每篇校对稿执行；此处只抓明显窜入）
+        modern_probes = (
+            "江泽民",
+            "張國燾",
+            "张国焘",
+            "鄧穎超",
+            "邓颖超",
+            "二千六百九十六年",
+            "中國國民黨第三次全國代表大會",
+            "中国国民党第三次全国代表大会",
+        )
+        for probe in modern_probes:
+            if probe in corrected and probe not in raw:
+                issues.append(f"疑似编造：出现 OCR 原文没有的「{probe}」")
 
         # 语义替换常见客户案例的硬探针（若 OCR 有而誊录改成现代说法）
         probes = [

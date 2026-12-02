@@ -148,9 +148,10 @@ class ArticleBinderTests(unittest.TestCase):
         units = bind_article_units(regions)
         ads = [u for u in units if u["kind"] == "advertisement"]
         self.assertEqual(1, len(ads))
-        article = next(u for u in units if u["kind"] == "article")
-        self.assertFalse(article["bound"])
-        self.assertNotIn("百齡機", article["body_text"])
+        # 广告不得充正文；空壳标题降级，不留 0 字文章
+        articles = [u for u in units if u["kind"] == "article"]
+        self.assertEqual([], articles)
+        self.assertNotIn("百齡機", " ".join(u.get("body_text") or "" for u in units if u["kind"] == "article"))
 
     def test_body_order_right_to_left_within_unit(self):
         regions = [
@@ -301,12 +302,22 @@ class ArticleBinderTests(unittest.TestCase):
                 "order": 1,
                 "bbox": {"x": 0.5, "y": 0.1, "width": 0.04, "height": 0.2},
                 "raw_text": "孤題",
-            }
+            },
+            {
+                "region_id": "b1",
+                "label": "body",
+                "article_id": "other",
+                "order": 2,
+                # 空间上够远，无法绑到孤題，形成未绑定正文单元
+                "bbox": {"x": 0.10, "y": 0.1, "width": 0.05, "height": 0.4},
+                "raw_text": "這段正文距離孤題過遠不會被空間綁定上去",
+            },
         ]
-        compact = units_for_prompt(bind_article_units(regions))
-        self.assertEqual(1, len(compact))
-        self.assertFalse(compact[0]["bound"])
-        self.assertIn("未绑定", compact[0]["note"])
+        units = bind_article_units(regions)
+        compact = units_for_prompt(units)
+        unbound = [c for c in compact if not c.get("bound")]
+        self.assertTrue(unbound)
+        self.assertTrue(any("未绑定" in (c.get("note") or "") for c in unbound))
 
     def test_reject_wide_body_as_spatial_neighbor(self):
         """过宽跨栏 body 不得仅凭边相碰被空间绑定。"""
@@ -329,9 +340,142 @@ class ArticleBinderTests(unittest.TestCase):
             },
         ]
         units = bind_article_units(regions)
-        article = next(u for u in units if u["kind"] == "article")
-        self.assertNotEqual("spatial", article["bind_method"])
-        self.assertNotIn("wide", article["region_ids"])
+        # 超宽框不得进 spatial 文章；空标题会被降级，wide 最多进 unbound
+        for u in units:
+            if u.get("kind") == "article":
+                self.assertNotEqual("spatial", u.get("bind_method"))
+                self.assertNotIn("wide", u.get("region_ids") or [])
+        spatial_ids = [
+            rid
+            for u in units
+            if u.get("bind_method") == "spatial"
+            for rid in (u.get("region_ids") or [])
+        ]
+        self.assertNotIn("wide", spatial_ids)
+
+    def test_content_repair_moves_scout_body_to_petition(self):
+        """标题回声+童军段应从北平抢到请命书；空壳题降级。"""
+        regions = [
+            {
+                "region_id": "t_peiping",
+                "label": "title",
+                "article_id": "a1",
+                "order": 1,
+                "bbox": {"x": 0.88, "y": 0.08, "width": 0.04, "height": 0.28},
+                "raw_text": "北平新組織成立說",
+            },
+            {
+                "region_id": "b_scout",
+                "label": "body",
+                "article_id": "a1",
+                "order": 2,
+                "bbox": {"x": 0.84, "y": 0.09, "width": 0.035, "height": 0.45},
+                "raw_text": "北平新組織成立說明凡外國之維持對華友好童軍開設教育班",
+            },
+            {
+                "region_id": "b_peiping",
+                "label": "body",
+                "article_id": "a1",
+                "order": 3,
+                "bbox": {"x": 0.80, "y": 0.09, "width": 0.035, "height": 0.45},
+                "raw_text": "南京失守以後北平將成立臨時政府王克敏出任",
+            },
+            {
+                "region_id": "t_petition",
+                "label": "title",
+                "article_id": "a2",
+                "order": 4,
+                "bbox": {"x": 0.70, "y": 0.08, "width": 0.04, "height": 0.30},
+                "raw_text": "上海基督教童子軍之請命書",
+            },
+            {
+                "region_id": "b_petition",
+                "label": "body",
+                "article_id": "a2",
+                "order": 5,
+                "bbox": {"x": 0.64, "y": 0.09, "width": 0.05, "height": 0.45},
+                "raw_text": "同胞弄得無家可歸災難中之災童亟待救助",
+            },
+            {
+                "region_id": "t_empty",
+                "label": "title",
+                "article_id": "a9",
+                "order": 6,
+                "bbox": {"x": 0.50, "y": 0.60, "width": 0.04, "height": 0.15},
+                "raw_text": "徽州四通八達",
+            },
+        ]
+        units = bind_article_units(regions, direction="vertical-rtl")
+        by_title = {
+            u.get("title_text"): u for u in units if u.get("title_text")
+        }
+        self.assertIn("北平新組織成立說", by_title)
+        self.assertIn("上海基督教童子軍之請命書", by_title)
+        self.assertNotIn("徽州四通八達", by_title)  # 空正文已降级
+        peiping = by_title["北平新組織成立說"]
+        petition = by_title["上海基督教童子軍之請命書"]
+        self.assertIn("臨時", peiping["body_text"])
+        self.assertNotIn("教育班", peiping["body_text"])
+        self.assertIn("教育班", petition["body_text"])
+        self.assertIn("無家可歸", petition["body_text"])
+
+    def test_promote_short_body_title_and_fill_returnee(self):
+        """短 body「小旅館」升为标题；返乡人员段从停刊混栏抢回。"""
+        regions = [
+            {
+                "region_id": "t_stop",
+                "label": "title",
+                "article_id": "a3",
+                "order": 1,
+                "bbox": {"x": 0.62, "y": 0.10, "width": 0.04, "height": 0.20},
+                "raw_text": "老申報宣告停刊",
+            },
+            {
+                "region_id": "b_mixed",
+                "label": "body",
+                "article_id": "a3",
+                "order": 2,
+                "bbox": {"x": 0.55, "y": 0.10, "width": 0.05, "height": 0.45},
+                "raw_text": (
+                    "客事曰兹因環境關係自十二月十五日起停刊特此通告，"
+                    "請處兵員奉命集中開路計五十餘人四十餘人給假回家"
+                ),
+            },
+            {
+                "region_id": "t_return",
+                "label": "title",
+                "article_id": "a8",
+                "order": 3,
+                "bbox": {"x": 0.78, "y": 0.70, "width": 0.04, "height": 0.20},
+                "raw_text": "返鄉運動會之籌備",
+            },
+            {
+                "region_id": "b_hotel_title",
+                "label": "body",
+                "article_id": "a6",
+                "order": 4,
+                "bbox": {"x": 0.34, "y": 0.62, "width": 0.035, "height": 0.12},
+                "raw_text": "小旅館",
+            },
+            {
+                "region_id": "b_hotel",
+                "label": "body",
+                "article_id": "a6",
+                "order": 5,
+                "bbox": {"x": 0.28, "y": 0.62, "width": 0.035, "height": 0.28},
+                "raw_text": "無論客有無行李皆須預付房金日付亦可",
+            },
+        ]
+        units = bind_article_units(regions, direction="vertical-rtl")
+        by_title = {
+            u.get("title_text"): u for u in units if u.get("title_text")
+        }
+        self.assertIn("小旅館", by_title)
+        self.assertIn("返鄉運動會之籌備", by_title)
+        self.assertIn("房金", by_title["小旅館"]["body_text"])
+        self.assertIn("給假", by_title["返鄉運動會之籌備"]["body_text"])
+        self.assertIn("停刊", by_title["老申報宣告停刊"]["body_text"])
+        self.assertNotIn("給假", by_title["老申報宣告停刊"]["body_text"])
 
 
 if __name__ == "__main__":
