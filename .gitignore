@@ -30,3 +30,7 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+
+# v2 generated outputs and local test documents
+/output/
+/testdata/
